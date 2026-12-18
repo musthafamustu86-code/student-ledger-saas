@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Student Finance Ledger</title>
+  <meta name="theme-color" content="#f4f5f8" />
+  <meta name="robots" content="noindex, nofollow" />
+
+  <!-- App icon (generated from the Sincere Academy logo) -->
+  <link rel="icon" type="image/png" sizes="32x32" href="img/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="img/apple-touch-icon.png" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <meta name="apple-mobile-web-app-title" content="Sincere Ledger" />
+  <meta name="application-name" content="Sincere Ledger" />
+
+  <!-- Apply the saved theme before first paint (prevents a white flash in dark mode) -->
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("theme");
+        if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+          document.documentElement.classList.add("dark");
+        }
+      } catch (e) {}
+    })();
+  </script>
+
+  <!-- Font pair: Fraunces (headings) + Inter (UI, tabular numbers for money) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <!-- Tailwind via CDN (layout/spacing utilities) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: "class",
+      theme: { extend: { fontFamily: { sans: ["Inter", "ui-sans-serif", "system-ui", "sans-serif"] } } },
+    };
+  </script>
+  <link rel="stylesheet" href="css/styles.css?v=20261217b" />
+
+  <!-- Libraries that earn their place. "defer" keeps them running before the module scripts. -->
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+</head>
+
+<body>
+  <!-- Launch animation (styles in css/styles.css, timing in js/app.js) -->
+  <div id="boot" role="status" aria-live="polite">
+    <div class="launch-stage" aria-hidden="true">
+      <div class="launch-glow"></div>
+      <div class="launch-sym">
+        <div class="launch-hand up"><img src="img/launch-hand-up.png" alt="" width="660" height="345" /></div>
+        <div class="launch-hand lo"><img src="img/launch-hand-low.png" alt="" width="660" height="345" /></div>
+      </div>
+      <div class="launch-wordmark">
+        <img class="d" src="img/launch-wordmark-dark.png" alt="" />
+        <img class="w" src="img/launch-wordmark-light.png" alt="" />
+      </div>
+      <div class="launch-rule"></div>
+      <p class="launch-tag">Student Finance Ledger</p>
+    </div>
+    <span class="sr-only">Loading…</span>
+  </div>
+
+  <!-- Shown when js/config.js still has placeholder values -->
+  <section id="screen-setup" class="screen" hidden>
+    <div style="min-height:100vh;display:grid;place-items:center;padding:1rem">
+      <div class="card card-pad" style="max-width:34rem">
+        <h1 class="page-title" style="font-size:1.5rem">Almost there — add your Firebase config</h1>
+        <p class="text-muted" style="margin:.75rem 0">Open <code>public/js/config.js</code> and replace the placeholder values with the config from your Firebase project (Project settings → General → Your apps → Web app). Then reload this page.</p>
+        <p class="text-muted">The full step-by-step guide is in <code>README.md</code>.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Login -->
+  <section id="screen-login" class="screen" hidden>
+    <div style="min-height:100vh;display:grid;place-items:center;padding:1rem">
+      <div class="card card-pad" style="width:100%;max-width:24rem">
+        <div class="flex items-center gap-3" style="margin-bottom:1.4rem">
+          <div class="brand-mark has-logo" id="login-mark"><img src="img/icon-192.png" alt="" /></div>
+          <div>
+            <div class="font-display" style="font-size:1.2rem;font-weight:600" id="login-school">School</div>
+            <div class="text-muted" style="font-size:.8rem">Admin sign in</div>
+          </div>
+        </div>
+        <form id="login-form" novalidate class="space-y-4">
+          <div>
+            <label class="label" for="login-email">Email</label>
+            <input id="login-email" class="input" type="email" autocomplete="username" inputmode="email" required />
+          </div>
+          <div>
+            <label class="label" for="login-password">Password</label>
+            <div class="pw-wrap">
+              <input id="login-password" class="input" type="password" autocomplete="current-password" required />
+              <button id="login-pw-toggle" class="pw-toggle" type="button" aria-label="Show password" aria-pressed="false"></button>
+            </div>
+          </div>
+          <p id="login-error" class="field-error" role="alert"></p>
+          <button id="login-submit" class="btn btn-primary" style="width:100%" type="submit">Sign in</button>
+          <button id="login-reset" class="btn btn-ghost btn-sm" style="width:100%" type="button">Forgot password?</button>
+        </form>
+        <p class="text-muted" style="font-size:.75rem;margin-top:1rem">Access is limited to approved administrators.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Signed in but not on the admin list -->
+  <section id="screen-denied" class="screen" hidden>
+    <div style="min-height:100vh;display:grid;place-items:center;padding:1rem">
+      <div class="card card-pad" style="max-width:28rem;text-align:center">
+        <h1 class="page-title" style="font-size:1.4rem">Not an approved admin</h1>
+        <p class="text-muted" style="margin:.75rem 0 1.25rem">This account (<span id="denied-email"></span>) is signed in but has not been added to the admin list, so it cannot see any data. Ask an existing admin to add it, then sign in again.</p>
+        <button id="denied-signout" class="btn btn-primary">Sign out</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- App shell -->
+  <div id="app" class="app-shell" hidden>
+    <aside class="sidebar no-print">
+      <div class="flex items-center gap-3" style="padding:.25rem .5rem 1.25rem">
+        <div class="brand-mark has-logo" data-brand-mark><img src="img/icon-192.png" alt="" /></div>
+        <div style="min-width:0">
+          <div class="font-display" style="font-weight:600;line-height:1.2" data-brand-school>School</div>
+          <div class="text-muted" style="font-size:.74rem" data-brand-tagline>Ledger</div>
+        </div>
+      </div>
+      <nav class="flex flex-col gap-1" aria-label="Main">
+        <a class="nav-link" data-nav="dashboard" href="#/dashboard"></a>
+        <a class="nav-link" data-nav="students" href="#/students"></a>
+        <a class="nav-link" data-nav="import" href="#/import"></a>
+        <a class="nav-link" data-nav="reports" href="#/reports"></a>
+      </nav>
+      <div style="margin-top:auto" class="flex flex-col gap-2">
+        <div class="text-muted" style="font-size:.78rem;padding:0 .5rem;word-break:break-all" data-user-email></div>
+        <div class="flex gap-2">
+          <button class="btn btn-ghost btn-sm" style="flex:1" data-theme-toggle type="button"></button>
+          <button class="btn btn-ghost btn-sm" style="flex:1" data-signout type="button"></button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="min-w-0">
+      <header class="topbar no-print">
+        <div class="flex items-center gap-3 min-w-0">
+          <div class="brand-mark has-logo" style="width:2rem;height:2rem" data-brand-mark><img src="img/icon-192.png" alt="" /></div>
+          <div class="font-display truncate" style="font-weight:600" data-brand-school>School</div>
+        </div>
+        <div class="flex items-center gap-1">
+          <button class="icon-btn" data-theme-toggle aria-label="Toggle dark mode" type="button"></button>
+          <button class="icon-btn" data-signout aria-label="Sign out" type="button"></button>
+        </div>
+      </header>
+      <main id="view" class="view" tabindex="-1"></main>
+    </div>
+
+    <nav class="bottom-nav no-print" aria-label="Main">
+      <a data-nav="dashboard" href="#/dashboard"></a>
+      <a data-nav="students" href="#/students"></a>
+      <a data-nav="import" href="#/import"></a>
+      <a data-nav="reports" href="#/reports"></a>
+    </nav>
+  </div>
+
+  <div id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
