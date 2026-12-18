@@ -1,42 +1,31 @@
-// Reports: whole-school (with date range) and individual ledger.
+// Reports: whole-school (with date range), individual ledger, and cash flow.
 // Exports: PDF (html2pdf), print-friendly layout, CSV.
 // Reads are kept low: with no date range the whole report uses each student's stored
 // totals (1 read per student). With a range it also reads only the transactions in it.
-import {
-  db, collection, collectionGroup, doc, getDoc, getDocs, query, where, orderBy, limit, startAfter,
-} from "./firebase.js";
+import { supabase, fetchAll, mapStudent, mapTx, fail } from "./db.js";
 import { APP } from "./config.js";
 import {
   esc, formatINR, formatNumber, formatPhone, fmtDate, fmtTime, todayStr, toCSV, downloadFile, slug,
 } from "./utils.js";
 import { icon, toast, setBusy, friendlyError, errorState, emptyState } from "./ui.js";
+import { state } from "./state.js";
 
-const PAGE = 500;
 let R = null;
 
 export function cleanup() {
   R = null;
 }
 
-// ---- Data loading -------------------------------------------------------------------
-async function loadAll(baseQueryFn) {
-  const out = [];
-  let cursor = null;
-  for (;;) {
-    const snap = await getDocs(baseQueryFn(cursor));
-    out.push(...snap.docs);
-    if (snap.docs.length < PAGE) break;
-    cursor = snap.docs[snap.docs.length - 1];
-  }
-  return out;
-}
+const schoolName = () => state.institution?.name || APP.name;
+const reportFooter = () => String(state.settings?.reportFooter || "").trim();
 
+// ---- Data loading -------------------------------------------------------------------
 async function loadStudents() {
   if (R.students) return R.students;
-  const docs = await loadAll((cur) =>
-    query(collection(db, "students"), orderBy("nameLower"), ...(cur ? [startAfter(cur)] : []), limit(PAGE))
+  const rows = await fetchAll(() =>
+    supabase.from("students").select("*").order("name_lower", { ascending: true })
   );
-  R.students = docs.map((d) => ({ id: d.id, ...d.data() }));
+  R.students = rows.map(mapStudent);
   return R.students;
 }
 
@@ -48,19 +37,18 @@ async function loadWholeReport(from, to, includeArchived) {
       s, dep: s.totalDeposits || 0, wd: s.totalWithdrawals || 0, bal: s.balance || 0, n: null,
     }));
   } else {
-    const cons = [];
-    if (from) cons.push(where("date", ">=", from));
-    if (to) cons.push(where("date", "<=", to));
-    const docs = await loadAll((cur) =>
-      query(collectionGroup(db, "transactions"), ...cons, orderBy("date"), ...(cur ? [startAfter(cur)] : []), limit(PAGE))
-    );
+    const docs = await fetchAll(() => {
+      let q = supabase.from("transactions").select("student_id,type,amount");
+      if (from) q = q.gte("tx_date", from);
+      if (to) q = q.lte("tx_date", to);
+      return q;
+    });
     const agg = new Map();
-    for (const d of docs) {
-      const sid = d.ref.parent.parent.id;
-      const t = d.data();
+    for (const t of docs) {
+      const sid = t.student_id;
       const a = agg.get(sid) || { dep: 0, wd: 0, n: 0 };
-      if (t.type === "deposit") a.dep += t.amount;
-      else a.wd += t.amount;
+      if (t.type === "deposit") a.dep += Number(t.amount) || 0;
+      else a.wd += Number(t.amount) || 0;
       a.n++;
       agg.set(sid, a);
     }
@@ -74,23 +62,22 @@ async function loadWholeReport(from, to, includeArchived) {
 }
 
 async function loadLedger(studentId, from, to) {
-  const sSnap = await getDoc(doc(db, "students", studentId));
-  if (!sSnap.exists()) throw new Error("Student not found.");
-  const cons = [];
-  if (from) cons.push(where("date", ">=", from));
-  if (to) cons.push(where("date", "<=", to));
-  const docs = await loadAll((cur) =>
-    query(collection(db, "students", studentId, "transactions"), ...cons, orderBy("date"), orderBy("createdAt"), ...(cur ? [startAfter(cur)] : []), limit(PAGE))
-  );
-  return { student: { id: sSnap.id, ...sSnap.data() }, txs: docs.map((d) => ({ id: d.id, ...d.data() })) };
+  const { data, error } = await supabase.from("students").select("*").eq("id", studentId).maybeSingle();
+  if (error) throw fail(error);
+  if (!data) throw new Error("Student not found.");
+  const docs = await fetchAll(() => {
+    let q = supabase.from("transactions").select("*").eq("student_id", studentId);
+    if (from) q = q.gte("tx_date", from);
+    if (to) q = q.lte("tx_date", to);
+    return q.order("tx_date", { ascending: true }).order("created_at", { ascending: true });
+  });
+  return { student: mapStudent(data), txs: docs.map(mapTx) };
 }
 
 // ---- Cash flow: every rupee in and out of the system, with running balance ----------
 function txMs(t) {
-  const c = t.createdAt;
-  if (c && typeof c.toMillis === "function") return c.toMillis();
-  if (c && typeof c.seconds === "number") return c.seconds * 1000;
-  return 0;
+  const ms = Date.parse(t.createdAt || "");
+  return Number.isFinite(ms) ? ms : 0;
 }
 
 /** Oldest first: by date, then time, then the exact save moment. */
@@ -103,20 +90,20 @@ function flowSort(a, b) {
 async function loadCashFlow(from, to) {
   const students = await loadStudents();
   const names = new Map(students.map((s) => [s.id, s.name || "Student"]));
-  const cons = to ? [where("date", "<=", to)] : [];
-  const docs = await loadAll((cur) =>
-    query(collectionGroup(db, "transactions"), ...cons, orderBy("date"), ...(cur ? [startAfter(cur)] : []), limit(PAGE))
-  );
+  const docs = await fetchAll(() => {
+    let q = supabase.from("transactions").select("*");
+    if (to) q = q.lte("tx_date", to);
+    return q.order("tx_date", { ascending: true }).order("created_at", { ascending: true });
+  });
   const all = docs.map((d) => {
-    const t = d.data();
-    const sid = d.ref.parent.parent?.id || "";
+    const t = mapTx(d);
     return {
-      studentId: sid,
-      name: names.get(sid) || t.studentName || "Student",
-      type: t.type === "deposit" ? "deposit" : "withdraw",
-      amount: Number(t.amount) || 0,
-      date: String(t.date || ""),
-      time: String(t.time || ""),
+      studentId: t.studentId,
+      name: names.get(t.studentId) || "Student",
+      type: t.type,
+      amount: t.amount,
+      date: t.date,
+      time: t.time,
       createdAt: t.createdAt,
     };
   }).sort(flowSort);
@@ -155,9 +142,14 @@ function periodText(from, to) {
 
 function sheetHead(title, sub) {
   return `<div class="sheet-head">
-    <div><h2>${esc(APP.schoolName)}</h2><div class="sub">${esc(title)}</div></div>
+    <div><h2>${esc(schoolName())}</h2><div class="sub">${esc(title)}</div></div>
     <div class="sub" style="text-align:right">${sub}<br>Generated ${esc(fmtDate(todayStr()))}</div>
   </div>`;
+}
+
+function footText(text) {
+  const f = reportFooter();
+  return esc(text) + (f ? ` · ${esc(f)}` : "");
 }
 
 function wholeSheet(rows, from, to, includeArchived) {
@@ -187,7 +179,7 @@ function wholeSheet(rows, from, to, includeArchived) {
       </tbody>
       <tfoot><tr><td></td><td>Total</td><td></td><td class="num">${formatINR(dep)}</td><td class="num">${formatINR(wd)}</td><td class="num">${formatINR(bal)}</td></tr></tfoot>
     </table>
-    <div class="foot">${ranged ? "Deposits and withdrawals cover the selected period; balance is each student's current balance. " : ""}${includeArchived ? "Archived students are included." : "Archived students are excluded."}</div>
+    <div class="foot">${footText(`${ranged ? "Deposits and withdrawals cover the selected period; balance is each student's current balance. " : ""}${includeArchived ? "Archived students are included." : "Archived students are excluded."}`)}</div>
   </div>`;
 }
 
@@ -223,7 +215,7 @@ function studentSheet(student, txs, from, to) {
           : `<tr><td colspan="6" style="text-align:center;padding:18px;color:#6b7280">No transactions in this period.</td></tr>`}
       </tbody>
     </table>
-    <div class="foot">The balance column is the running balance after each entry. Entries are permanent records.</div>
+    <div class="foot">${footText("The balance column is the running balance after each entry. Entries are permanent records.")}</div>
   </div>`;
 }
 
@@ -267,7 +259,7 @@ function cashFlowSheet(flow, from, to) {
         <td class="num">${formatINR(flow.closing)}</td>
       </tr></tfoot>
     </table>
-    <div class="foot">The balance starts at ₹0 on the first entry in the system. Each deposit adds to it and each withdrawal deducts from it. Balance after is the running total in the system at that moment.</div>
+    <div class="foot">${footText("The balance starts at ₹0 on the first entry in the system. Each deposit adds to it and each withdrawal deducts from it. Balance after is the running total in the system at that moment.")}</div>
   </div>`;
 }
 

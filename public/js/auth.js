@@ -1,89 +1,108 @@
-// Authentication + the admin check.
-// Anyone can *try* to sign in, but the data is only readable if /admins/{uid} exists
-// (enforced again, server-side, by firestore.rules).
-import {
-  auth,
-  db,
-  doc,
-  getDoc,
-  setDoc,
-  serverTimestamp,
-  onAuthStateChanged,
-  signInWithEmailAndPassword,
-  signOut,
-  sendPasswordResetEmail,
-} from "./firebase.js";
-import { state } from "./state.js";
+// Authentication + the membership / role check.
+// Anyone can sign in, but data is only visible through Row Level Security,
+// which needs an active institution membership or platform admin row.
+import { supabase, rpc, fail, mapSettings, mapInstitution, mapMember } from "./db.js";
+import { state, resetState } from "./state.js";
 
-const ZERO_SUMMARY = () => ({
-  totalStudents: 0,
-  archivedStudents: 0,
-  totalDeposits: 0,
-  totalWithdrawals: 0,
-  netBalance: 0,
-  txCount: 0,
-  depositsByDay: {},
-  updatedAt: serverTimestamp(),
-});
+/** Load the signed-in user's profile, institution, role and access into `state`. */
+export async function loadContext() {
+  const { data: sess, error: sessErr } = await supabase.auth.getSession();
+  if (sessErr) throw fail(sessErr);
+  const user = sess?.session?.user;
+  if (!user) {
+    resetState();
+    return null;
+  }
 
-/** Create meta/summary on first run (the rules only allow creating it with zeros). */
-async function ensureSummary() {
-  const ref = doc(db, "meta", "summary");
-  const snap = await getDoc(ref);
-  if (!snap.exists()) await setDoc(ref, ZERO_SUMMARY());
+  resetState();
+  const uid = user.id;
+  const email = user.email || "";
+
+  const { data: prof } = await supabase.from("profiles").select("full_name,email").eq("id", uid).maybeSingle();
+  const fullName = prof?.full_name || user.user_metadata?.full_name || "";
+  state.user = { id: uid, email: prof?.email || email, name: fullName || prof?.email || email };
+
+  // Active membership. Prefer an admin membership when the user has several.
+  const { data: rows, error: memErr } = await supabase
+    .from("institution_members")
+    .select("id,institution_id,role,permissions,status")
+    .eq("user_id", uid)
+    .eq("status", "active")
+    .order("created_at", { ascending: true });
+  if (memErr) throw fail(memErr);
+  const memberships = rows || [];
+  const mem = memberships.find((m) => m.role === "admin") || memberships[0] || null;
+
+  if (mem) {
+    const [instRes, setRes, licRes] = await Promise.all([
+      supabase.from("institutions").select("*").eq("id", mem.institution_id).maybeSingle(),
+      supabase.from("institution_settings").select("*").eq("institution_id", mem.institution_id).maybeSingle(),
+      supabase.from("licences").select("*").eq("institution_id", mem.institution_id).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    ]);
+    if (instRes.error) throw fail(instRes.error);
+    state.institution = mapInstitution(instRes.data);
+    state.settings = mapSettings(setRes.data);
+    state.membership = { id: mem.id, role: mem.role, permissions: mem.permissions || {} };
+    state.role = mem.role;
+    state.licence = licRes.data || null;
+
+    if (state.institution?.status === "suspended") state.access = "suspended";
+    else if (state.institution?.status === "pending") state.access = "pending";
+    else if (mem.role === "admin" && state.licence && state.licence.type !== "lifetime" && state.licence.expires_at && new Date(state.licence.expires_at) <= new Date()) state.access = "expired";
+    else state.access = "ok";
+  }
+
+  // Platform admin check: superadmin_stats() only succeeds for platform admins.
+  try {
+    await rpc("superadmin_stats");
+    state.isSuperAdmin = true;
+  } catch (_) {
+    state.isSuperAdmin = false;
+  }
+
+  return state.user;
 }
 
-export function watchAuth({ onReady, onSignedOut, onDenied, onError }) {
-  onAuthStateChanged(auth, async (user) => {
-    if (!user) {
-      state.user = null;
-      onSignedOut();
-      return;
-    }
-    try {
-      const snap = await getDoc(doc(db, "admins", user.uid));
-      if (!snap.exists()) {
-        state.user = null;
-        onDenied(user);
-        return;
-      }
-      state.user = { uid: user.uid, email: user.email, name: snap.data().name || user.email };
-      await ensureSummary();
-      onReady(state.user);
-    } catch (e) {
-      onError(e);
-    }
-  });
+/** Full reload of the context (after settings change, onboarding, licence change, etc.). */
+export async function refreshContext() {
+  return loadContext();
 }
 
 export function login(email, password) {
-  return signInWithEmailAndPassword(auth, email.trim(), password);
+  return supabase.auth.signInWithPassword({ email: email.trim(), password });
+}
+
+export function signUp(email, password, fullName) {
+  return supabase.auth.signUp({
+    email: email.trim(),
+    password,
+    options: { data: { full_name: fullName.trim() } },
+  });
 }
 
 export function logout() {
-  return signOut(auth);
+  return supabase.auth.signOut();
 }
 
 export function resetPassword(email) {
-  return sendPasswordResetEmail(auth, email.trim());
+  const redirectTo = location.origin + location.pathname;
+  return supabase.auth.resetPasswordForEmail(email.trim(), { redirectTo });
+}
+
+export function updatePassword(password) {
+  return supabase.auth.updateUser({ password });
 }
 
 export function loginErrorMessage(e) {
-  switch (e?.code) {
-    case "auth/invalid-credential":
-    case "auth/wrong-password":
-    case "auth/user-not-found":
-    case "auth/invalid-email":
-      return "Incorrect email or password.";
-    case "auth/too-many-requests":
-      return "Too many attempts. Wait a few minutes or reset your password.";
-    case "auth/user-disabled":
-      return "This account has been disabled.";
-    case "auth/network-request-failed":
-      return "Network problem. Check your connection and try again.";
-    case "auth/operation-not-allowed":
-      return "Email/Password sign-in is not enabled in Firebase Authentication yet.";
-    default:
-      return e?.message || "Could not sign in. Please try again.";
-  }
+  const msg = String(e?.message || "");
+  const code = String(e?.code || e?.status || "");
+  if (/invalid login credentials/i.test(msg)) return "Incorrect email or password.";
+  if (/email not confirmed/i.test(msg)) return "Confirm your email first. Check your inbox for the link.";
+  if (/rate limit|too many/i.test(msg) || code === "429") return "Too many attempts. Wait a few minutes or reset your password.";
+  if (/user already registered/i.test(msg)) return "An account with this email already exists. Sign in instead.";
+  if (/password should be at least/i.test(msg)) return "Password is too short (use at least 6 characters).";
+  if (/unable to validate email|invalid email/i.test(msg)) return "Enter a valid email address.";
+  if (/failed to fetch|network|fetch/i.test(msg)) return "Network problem. Check your connection and try again.";
+  if (/user is banned|disabled/i.test(msg)) return "This account has been disabled.";
+  return msg || "Could not sign in. Please try again.";
 }

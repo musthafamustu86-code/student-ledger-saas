@@ -1,28 +1,28 @@
-// Dashboard: ONE document read (meta/summary) for the totals and chart, plus two
-// small lists: the balance leaderboard (top students by balance) and the latest
-// transactions across every student.
-import {
-  db, doc, getDoc, getDocs, collection, collectionGroup, query, where, orderBy, limit, startAfter, onSnapshot,
-} from "./firebase.js";
+// Dashboard: one stats row (institution_stats) for totals and chart, plus
+// the balance leaderboard, the latest transactions and the running cash flow.
+import { supabase, fail, fetchAll, mapTx } from "./db.js";
 import { esc, formatINR, formatNumber, MONTHS, todayStr, fmtDate, fmtTime, waLink } from "./utils.js";
-import { icon, skeletonCards, countUp, staggerIn, friendlyError, errorState, emptyState } from "./ui.js";
+import { icon, countUp, staggerIn, friendlyError, errorState, emptyState } from "./ui.js";
 import { txMessage } from "./ledger.js";
 import { state } from "./state.js";
 
 let chart = null;
 let themeListener = null;
-let ieUnsubs = [];
+let timers = [];
+let aliveFlag = false;
 
-const LB_PAGE = 500;     // students read per page while loading the full ranking
-const RT_PAGE = 500;     // transactions read per page while loading the full list
+const RT_LIMIT = 500;     // latest transactions shown in "Recent transactions"
+const FLOW_LIMIT = 500;   // oldest entries used for the running balance
+const REFRESH_MS = 20000;
 
 export function cleanup() {
+  aliveFlag = false;
   chart?.destroy();
   chart = null;
   if (themeListener) document.removeEventListener("themechange", themeListener);
   themeListener = null;
-  ieUnsubs.forEach((u) => { try { u(); } catch { /* already closed */ } });
-  ieUnsubs = [];
+  timers.forEach((t) => clearInterval(t));
+  timers = [];
 }
 
 function header(name) {
@@ -138,47 +138,68 @@ function drawChart(canvas, map, mode) {
   });
 }
 
+// ---- Summary helpers ------------------------------------------------------------
+function mapStats(r) {
+  if (!r) return {};
+  return {
+    totalStudents: Number(r.total_students) || 0,
+    archivedStudents: Number(r.archived_students) || 0,
+    totalDeposits: Number(r.total_deposits) || 0,
+    totalWithdrawals: Number(r.total_withdrawals) || 0,
+    netBalance: Number(r.net_balance) || 0,
+    txCount: Number(r.tx_count) || 0,
+    depositsByDay: r.deposits_by_day || {},
+    updatedAt: r.updated_at || null,
+  };
+}
+
+async function fetchStats() {
+  const { data, error } = await supabase
+    .from("institution_stats")
+    .select("*")
+    .eq("institution_id", state.institution.id)
+    .maybeSingle();
+  if (error) throw fail(error);
+  return mapStats(data);
+}
+
+async function fetchStudentMap() {
+  const rows = await fetchAll(() =>
+    supabase.from("students").select("id,name,grade,phone,archived").eq("institution_id", state.institution.id).order("id")
+  );
+  const m = new Map();
+  rows.forEach((s) => m.set(s.id, { name: s.name || "Student", grade: s.grade || "", phone: s.phone || "", archived: !!s.archived }));
+  return m;
+}
+
+async function loadLeaderboard() {
+  return fetchAll(() =>
+    supabase
+      .from("students")
+      .select("id,name,grade,phone,balance,archived")
+      .eq("institution_id", state.institution.id)
+      .eq("archived", false)
+      .order("balance", { ascending: false })
+      .order("name_lower", { ascending: true })
+      .order("id")
+  );
+}
+
+async function loadRecent() {
+  const { data, error } = await supabase
+    .from("transactions")
+    .select("*")
+    .eq("institution_id", state.institution.id)
+    .order("tx_date", { ascending: false })
+    .order("tx_time", { ascending: false })
+    .order("created_at", { ascending: false })
+    .limit(RT_LIMIT);
+  if (error) throw fail(error);
+  return (data || []).map(mapTx);
+}
+
 // ---- Balance leaderboard + recent transactions ------------------------------------
 const ROW = "display:grid;align-items:center;gap:.15rem .7rem;padding:.72rem 1.25rem;border-top:1px solid var(--line);color:inherit;text-decoration:none";
-
-/** Every transaction across all students, newest date first. Reads in pages of 500. */
-async function loadRecent(ctx) {
-  const all = [];
-  let cursor = null;
-  for (;;) {
-    const cons = [orderBy("date", "desc"), limit(RT_PAGE)];
-    if (cursor) cons.push(startAfter(cursor));
-    const snap = await getDocs(query(collectionGroup(db, "transactions"), ...cons));
-    if (!ctx.alive()) return null;
-    snap.docs.forEach((d) => all.push({
-      id: d.id,
-      studentId: d.ref.parent.parent?.id || "",
-      ...d.data(),
-    }));
-    if (snap.docs.length < RT_PAGE) break;
-    cursor = snap.docs[snap.docs.length - 1];
-  }
-  return all;
-}
-
-/** Each active student, highest balance first. Reads in pages of 500. */
-async function loadLeaderboard(ctx) {
-  const all = [];
-  let cursor = null;
-  for (;;) {
-    const cons = [orderBy("balance", "desc"), limit(LB_PAGE)];
-    if (cursor) cons.push(startAfter(cursor));
-    const snap = await getDocs(query(collection(db, "students"), ...cons));
-    if (!ctx.alive()) return null;
-    snap.docs.forEach((d) => {
-      const s = { id: d.id, ...d.data() };
-      if (!s.archived) all.push(s);
-    });
-    if (snap.docs.length < LB_PAGE) break;
-    cursor = snap.docs[snap.docs.length - 1];
-  }
-  return all;
-}
 
 function lbRow(s, i) {
   return `<a class="lbrow" href="#/student/${encodeURIComponent(s.id)}" aria-label="Open ${esc(s.name)}"
@@ -216,23 +237,7 @@ function rtRow(t) {
   </div>`;
 }
 
-// ---- Live system cash flow: every rupee in and out, with running balance ---------
-const FLOW_LIMIT = 3000; // latest entries loaded for the running balance
-
-function flowMs(t) {
-  const c = t.createdAt;
-  if (c && typeof c.toMillis === "function") return c.toMillis();
-  if (c && typeof c.seconds === "number") return c.seconds * 1000;
-  return 0;
-}
-
-/** Oldest first: by date, then time, then the exact save moment. */
-function flowOrder(a, b) {
-  if (a.date !== b.date) return a.date < b.date ? -1 : 1;
-  if (a.time !== b.time) return String(a.time || "").localeCompare(String(b.time || ""));
-  return flowMs(a) - flowMs(b);
-}
-
+// ---- Cash flow: every rupee in and out, with running balance -----------------------
 function flowRowsHtml(entries) {
   let bal = 0;
   const rows = [`<div class="cf-row cf-open">
@@ -258,12 +263,24 @@ function clockNow() {
   return new Date().toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
 }
 
-/**
- * Live cash flow: one listener on meta/summary for the all-time totals, one on every
- * transaction in date order for the running balance, and one on students for names.
- * All three update without a reload.
- */
-function subscribeFlow(root, ctx) {
+async function loadFlow() {
+  const [statsRes, txRes, namesRes] = await Promise.all([
+    fetchStats(),
+    supabase
+      .from("transactions")
+      .select("id,student_id,type,amount,tx_date,tx_time,created_at")
+      .eq("institution_id", state.institution.id)
+      .order("tx_date", { ascending: true })
+      .order("tx_time", { ascending: true })
+      .order("created_at", { ascending: true })
+      .limit(FLOW_LIMIT),
+    fetchStudentMap(),
+  ]);
+  if (txRes.error) throw fail(txRes.error);
+  return { stats: statsRes, txs: txRes.data || [], names: namesRes };
+}
+
+async function paintFlow(root) {
   const body = root.querySelector("#ie-body");
   if (!body) return;
   const incEl = body.querySelector("#ie-inc");
@@ -272,120 +289,40 @@ function subscribeFlow(root, ctx) {
   const rowsEl = body.querySelector("#ie-rows");
   const stampEl = root.querySelector("#ie-updated");
   const stamp = (t) => { if (stampEl) stampEl.textContent = t; };
+  try {
+    const { stats, txs, names } = await loadFlow();
+    if (!aliveFlag || !document.body.contains(body)) return;
 
-  ieUnsubs.forEach((u) => { try { u(); } catch { /* already closed */ } });
-  ieUnsubs = [];
-
-  const totals = { income: 0, expense: 0 };
-  const paintTotals = () => {
-    const net = totals.income - totals.expense;
-    incEl.textContent = formatINR(totals.income);
-    expEl.textContent = formatINR(totals.expense);
+    const income = stats.totalDeposits || 0;
+    const expense = stats.totalWithdrawals || 0;
+    const net = income - expense;
+    incEl.textContent = formatINR(income);
+    expEl.textContent = formatINR(expense);
     netEl.textContent = formatINR(net);
     netEl.style.color = net < 0 ? "var(--neg)" : "";
-  };
 
-  ieUnsubs.push(onSnapshot(doc(db, "meta", "summary"), (snap) => {
-    if (!ctx.alive()) return;
-    const s = snap.exists() ? snap.data() : {};
-    totals.income = Number(s.totalDeposits) || 0;
-    totals.expense = Number(s.totalWithdrawals) || 0;
-    paintTotals();
-    stamp("Live · updated " + clockNow());
-  }, (e) => {
-    if (!ctx.alive()) return;
-    stamp("Live · totals could not load: " + friendlyError(e));
-  }));
+    const entries = txs.map((t) => ({
+      type: t.type === "deposit" ? "deposit" : "withdraw",
+      amount: Number(t.amount) || 0,
+      date: String(t.tx_date || "").slice(0, 10),
+      time: String(t.tx_time || "").slice(0, 5),
+      name: names.get(t.student_id)?.name || "Student",
+    }));
 
-  const names = new Map();
-  let txs = [];
-  let ready = false;
-  let pinned = true; // follow the newest entry while the reader is at the bottom
-
-  const paintRows = () => {
-    if (!ready) return;
-    rowsEl.innerHTML = txs.length
-      ? flowRowsHtml(txs)
+    rowsEl.innerHTML = entries.length
+      ? flowRowsHtml(entries)
       : `<p class="text-muted" style="padding:1rem 1.25rem;font-size:.85rem">No entries yet. The first deposit or withdrawal will show here.</p>`;
     rowsEl.setAttribute("aria-busy", "false");
-    if (pinned) rowsEl.scrollTop = rowsEl.scrollHeight;
+    rowsEl.scrollTop = rowsEl.scrollHeight;
     stamp("Live · updated " + clockNow());
-  };
-
-  // Scroll to the newest entry on first paint, and stay there for live updates
-  // unless the reader has scrolled up to older entries.
-  rowsEl.addEventListener("scroll", () => {
-    pinned = rowsEl.scrollHeight - rowsEl.scrollTop - rowsEl.clientHeight < 40;
-  }, { passive: true });
-
-  ieUnsubs.push(onSnapshot(collection(db, "students"), (snap) => {
-    if (!ctx.alive()) return;
-    names.clear();
-    snap.forEach((d) => names.set(d.id, d.data().name || "Student"));
-    txs.forEach((t) => { t.name = t.docName || names.get(t.studentId) || "Student"; });
-    paintRows();
-  }, (e) => console.warn("Dashboard: student names for cash flow could not load.", e)));
-
-  ieUnsubs.push(onSnapshot(
-    query(collectionGroup(db, "transactions"), orderBy("date", "asc"), limit(FLOW_LIMIT)),
-    (snap) => {
-      if (!ctx.alive()) return;
-      txs = snap.docs.map((d) => {
-        const t = d.data();
-        const sid = d.ref.parent.parent?.id || "";
-        const docName = t.studentName || "";
-        return {
-          id: d.id, studentId: sid, docName,
-          name: docName || names.get(sid) || "Student",
-          type: t.type, amount: Number(t.amount) || 0,
-          date: String(t.date || ""), time: String(t.time || ""), createdAt: t.createdAt,
-        };
-      }).sort(flowOrder);
-      ready = true;
-      paintRows();
-    },
-    (e) => {
-      if (!ctx.alive()) return;
-      console.warn("Dashboard: cash flow list could not load.", e);
-      rowsEl.innerHTML = `<p class="text-muted" style="padding:.9rem 1.25rem;font-size:.8rem">The entry list is not available right now. The totals above are still live.</p>`;
-      rowsEl.setAttribute("aria-busy", "false");
-    }
-  ));
+  } catch (e) {
+    if (!aliveFlag) return;
+    stamp("Live · totals could not load: " + friendlyError(e));
+  }
 }
 
 function sectionError(e) {
   return `<p class="text-muted" style="padding:1rem 1.25rem;font-size:.85rem">${esc(friendlyError(e))}</p>`;
-}
-
-function stamp(t) {
-  const c = t.createdAt;
-  if (!c) return 0;
-  if (typeof c.toMillis === "function") return c.toMillis();
-  return (Number(c.seconds) || 0) * 1000;
-}
-
-function newestFirst(a, b) {
-  return a.date === b.date ? stamp(b) - stamp(a) : (a.date < b.date ? 1 : -1);
-}
-
-/**
- * Used when the collection-group query is not indexed yet: read the last two
- * entries of every active student, then merge. Only single-field indexes are
- * needed, so it always works.
- */
-async function recentFromStudents() {
-  const snap = await getDocs(query(collection(db, "students"), where("archived", "==", false)));
-  const students = snap.docs.map((d) => ({ id: d.id, name: d.data().name, archived: d.data().archived }));
-  const out = [];
-  for (let i = 0; i < students.length; i += 10) {
-    const part = await Promise.all(students.slice(i, i + 10).map((s) =>
-      getDocs(query(collection(db, "students", s.id, "transactions"), orderBy("createdAt", "desc"), limit(2)))
-        .then((snap2) => snap2.docs.map((d) => ({ id: d.id, studentId: s.id, studentName: s.name, ...d.data() })))
-        .catch(() => [])
-    ));
-    out.push(...part.flat());
-  }
-  return out;
 }
 
 async function loadLists(root, ctx) {
@@ -393,16 +330,16 @@ async function loadLists(root, ctx) {
   const rt = root.querySelector("#rt-list");
   if (!lb || !rt) return;
 
-  const students = new Map();
-  const [lbRes, rtRes] = await Promise.allSettled([
-    loadLeaderboard(ctx),
-    loadRecent(ctx),
+  const [lbRes, rtRes, namesRes] = await Promise.allSettled([
+    loadLeaderboard(),
+    loadRecent(),
+    fetchStudentMap(),
   ]);
-  if (!ctx.alive()) return;
+  if (!ctx.alive() || !aliveFlag) return;
+  const students = namesRes.status === "fulfilled" ? namesRes.value : new Map();
 
-  if (lbRes.status === "fulfilled" && lbRes.value) {
+  if (lbRes.status === "fulfilled") {
     const top = lbRes.value;
-    top.forEach((s) => students.set(s.id, { name: s.name || "Student", grade: s.grade || "", phone: s.phone || "" }));
     lb.innerHTML = top.length
       ? `<div class="lb-head" aria-hidden="true"><span>#</span><span>Student</span><span>Balance</span></div>` +
         `<div class="lb-scroll" tabindex="0" aria-label="Full balance ranking, scroll for more">${top.map(lbRow).join("")}</div>`
@@ -416,23 +353,11 @@ async function loadLists(root, ctx) {
     lb.innerHTML = sectionError(lbRes.reason);
   }
 
-  let recent = [];
-  if (rtRes.status === "fulfilled" && rtRes.value) {
-    recent = rtRes.value;
-  } else {
-    console.warn("Dashboard: recent transactions fell back to per-student reads.", rtRes.reason);
-    try {
-      recent = await recentFromStudents();
-    } catch (e) {
-      if (!ctx.alive()) return;
-      rt.innerHTML = sectionError(e);
-      return;
-    }
-    if (!ctx.alive()) return;
+  if (rtRes.status !== "fulfilled") {
+    rt.innerHTML = sectionError(rtRes.reason);
+    return;
   }
-
-  recent.sort(newestFirst);
-
+  const recent = rtRes.value;
   if (!recent.length) {
     rt.innerHTML = emptyState({
       iconName: "inbox",
@@ -441,24 +366,9 @@ async function loadLists(root, ctx) {
     });
     return;
   }
-
-  const missing = [...new Set(recent.map((t) => t.studentId))]
-    .filter((id) => id && !students.has(id));
-  if (missing.length) {
-    const snaps = await Promise.all(
-      missing.map((id) => getDoc(doc(db, "students", id)).catch(() => null))
-    );
-    if (!ctx.alive()) return;
-    snaps.forEach((snap, i) => {
-      if (snap?.exists()) {
-        const d = snap.data();
-        students.set(missing[i], { name: d.name || "Student", grade: d.grade || "", phone: d.phone || "" });
-      }
-    });
-  }
   recent.forEach((t) => {
     const s = students.get(t.studentId);
-    const name = t.studentName || s?.name || "Student";
+    const name = s?.name || "Student";
     t.studentName = name;
     t.student = { name, grade: s?.grade || "" };
     t.phone = s?.phone || "";
@@ -467,12 +377,12 @@ async function loadLists(root, ctx) {
 }
 
 export async function render(root, ctx) {
-  root.innerHTML = header(state.user?.name?.split(" ")[0] && !state.user.name.includes("@") ? state.user.name.split(" ")[0] : "") + skeletonCards(4);
+  const first = state.user?.name && !state.user.name.includes("@") ? state.user.name.split(" ")[0] : "";
+  root.innerHTML = header(first) + `<div class="skel" style="height:6rem"></div>`;
 
   let s;
   try {
-    const snap = await getDoc(doc(db, "meta", "summary")); // the ONLY summary read on this page
-    s = snap.exists() ? snap.data() : {};
+    s = await fetchStats();
   } catch (e) {
     if (!ctx.alive()) return;
     root.innerHTML = header("") + errorState(friendlyError(e));
@@ -481,12 +391,13 @@ export async function render(root, ctx) {
   }
   if (!ctx.alive()) return;
 
+  aliveFlag = true;
   const num = (k) => Number(s[k]) || 0;
-  const updated = s.updatedAt?.toDate ? s.updatedAt.toDate() : null;
+  const updated = s.updatedAt ? new Date(s.updatedAt) : null;
   const hasDeposits = num("totalDeposits") > 0;
 
   root.innerHTML = `
-    ${header(state.user?.name && !state.user.name.includes("@") ? state.user.name.split(" ")[0] : "")}
+    ${header(first)}
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
       <div class="card card-pad hero-card sm:col-span-2 lg:col-span-1 card-hover" data-reveal>
         <div class="flex items-center justify-between"><span class="stat-label">Net balance held</span></div>
@@ -522,7 +433,7 @@ export async function render(root, ctx) {
         <div>
           <h2 id="ie-title" class="font-display" style="font-size:1.15rem;font-weight:600">Income, expense and balance</h2>
           <p class="text-muted" style="font-size:.78rem">Every rupee in and out of the system, in date order</p>
-          <p class="text-muted" style="font-size:.78rem"><span class="live-dot" aria-hidden="true"></span> <span id="ie-updated">Connecting…</span></p>
+          <p class="text-muted" style="font-size:.78rem"><span class="live-dot" aria-hidden="true"></span> <span id="ie-updated">Loading…</span></p>
         </div>
         <a class="btn btn-ghost btn-sm" href="#/reports">Full report</a>
       </div>
@@ -534,7 +445,7 @@ export async function render(root, ctx) {
         </div>
         <div class="cf-head" aria-hidden="true"><span>Date &amp; time</span><span>Student</span><span>Added / deducted</span><span>Balance after</span></div>
         <div id="ie-rows" class="cf-scroll" aria-busy="true" tabindex="0" aria-label="All transactions with running balance"><div style="padding:1rem 1.25rem"><div class="skel" style="height:2rem;margin-bottom:.45rem"></div><div class="skel" style="height:2rem;margin-bottom:.45rem"></div><div class="skel" style="height:2rem"></div></div></div>
-        <p class="ie-foot">The balance starts at ₹0. Each deposit adds to it and each withdrawal deducts from it. The list shows the latest entries first at the bottom and updates live.</p>
+        <p class="ie-foot">The balance starts at ₹0. Each deposit adds to it and each withdrawal deducts from it. This panel refreshes every 20 seconds while the page is open.</p>
       </div>
     </section>
 
@@ -554,7 +465,7 @@ export async function render(root, ctx) {
         <div class="flex items-start justify-between gap-3 flex-wrap" style="padding:1rem 1.25rem;border-bottom:1px solid var(--line)">
           <div>
             <h2 id="rt-title" class="font-display" style="font-size:1.15rem;font-weight:600">Recent transactions</h2>
-            <p class="text-muted" style="font-size:.78rem">Latest deposits and withdrawals, all students. Scroll the list to see all entries.</p>
+            <p class="text-muted" style="font-size:.78rem">Latest deposits and withdrawals, all students.</p>
           </div>
           <a class="btn btn-ghost btn-sm" href="#/reports">Reports</a>
         </div>
@@ -569,7 +480,7 @@ export async function render(root, ctx) {
   countUp(root.querySelector("#st-stu"), num("totalStudents"), { format: formatNumber });
 
   void loadLists(root, ctx);
-  subscribeFlow(root, ctx);
+  void paintFlow(root);
 
   let chartMap = s.depositsByDay || {};
   let chartMode = "daily";
@@ -587,22 +498,32 @@ export async function render(root, ctx) {
     document.addEventListener("themechange", themeListener);
   }
 
-  // Keep the four summary cards and the chart live, so a deposit or withdrawal
-  // recorded anywhere shows up here without a reload.
-  ieUnsubs.push(onSnapshot(doc(db, "meta", "summary"), (snap) => {
-    if (!ctx.alive()) return;
-    const d = snap.exists() ? snap.data() : {};
-    const n = (k) => Number(d[k]) || 0;
-    const set = (sel, text) => { const el = root.querySelector(sel); if (el) el.textContent = text; };
-    set("#st-net", formatINR(n("netBalance")));
-    set("#st-dep", formatINR(n("totalDeposits")));
-    set("#st-wd", formatINR(n("totalWithdrawals")));
-    set("#st-stu", formatNumber(n("totalStudents")));
-    set("#st-stu-extra", `${formatNumber(n("archivedStudents"))} archived · ${formatNumber(n("txCount"))} transactions`);
-    const nextMap = d.depositsByDay || {};
-    if (canvas && JSON.stringify(nextMap) !== JSON.stringify(chartMap)) {
-      chartMap = nextMap;
-      drawChart(canvas, chartMap, chartMode);
-    }
-  }, (e) => console.warn("Dashboard: summary live updates stopped.", e)));
+  // Refresh summary cards, chart and cash flow every 20 seconds while the tab is visible.
+  const refresh = async () => {
+    if (!aliveFlag || !ctx.alive() || document.hidden) return;
+    try {
+      const next = await fetchStats();
+      if (!aliveFlag) return;
+      const set = (sel, text) => { const el = root.querySelector(sel); if (el) el.textContent = text; };
+      set("#st-net", formatINR(next.netBalance));
+      set("#st-dep", formatINR(next.totalDeposits));
+      set("#st-wd", formatINR(next.totalWithdrawals));
+      set("#st-stu", formatNumber(next.totalStudents));
+      set("#st-stu-extra", `${formatNumber(next.archivedStudents)} archived · ${formatNumber(next.txCount)} transactions`);
+      const nextMap = next.depositsByDay || {};
+      if (canvas && JSON.stringify(nextMap) !== JSON.stringify(chartMap)) {
+        chartMap = nextMap;
+        drawChart(canvas, chartMap, chartMode);
+      }
+      const updatedAt = next.updatedAt ? new Date(next.updatedAt) : null;
+      const stampEl = root.querySelector("#ie-updated");
+      if (stampEl && updatedAt && String(next.updatedAt) !== String(s.updatedAt)) {
+        s = next;
+        void loadLists(root, ctx);
+        void paintFlow(root);
+      }
+    } catch (_) { /* keep the last good values */ }
+  };
+  timers.push(setInterval(refresh, REFRESH_MS));
+  timers.push(setInterval(() => { if (aliveFlag && ctx.alive() && !document.hidden) void paintFlow(root); }, REFRESH_MS * 2));
 }

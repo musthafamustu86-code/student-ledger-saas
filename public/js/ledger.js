@@ -1,25 +1,22 @@
 // Student detail + ledger.
-// Every deposit/withdrawal is ONE Firestore transaction that writes:
-//   1. the new ledger entry          (students/{id}/transactions/{txId})  create-only
-//   2. the student's balance/totals  (students/{id})
-//   3. the dashboard summary         (meta/summary)
-// The security rules verify that all three agree, so they can never drift apart.
-import {
-  db, collection, doc, getDoc, getDocs, query, orderBy, limit, startAfter,
-  runTransaction, serverTimestamp, increment,
-} from "./firebase.js";
+// Every deposit/withdrawal is ONE server function (record_transaction) that writes:
+//   1. the new ledger entry          (transactions)
+//   2. the student's balance/totals  (students)
+//   3. the dashboard summary         (institution_stats)
+// in a single database transaction, so they can never drift apart.
+import { supabase, rpc, uuid, mapStudent, mapTx, fail } from "./db.js";
 import { APP } from "./config.js";
 import {
-  esc, formatINR, formatPhone, fmtDate, fmtTime, todayStr, timeStr, waLink, initials, AppError,
+  esc, formatINR, formatPhone, fmtDate, fmtTime, todayStr, timeStr, waLink, initials,
 } from "./utils.js";
 import {
   icon, toast, openModal, confirmDialog, setBusy, countUp, staggerIn, skeletonLines, emptyState,
   errorState, friendlyError, successMark,
 } from "./ui.js";
 import { openStudentForm, openPinDialog, archiveStudent, restoreStudent } from "./students.js";
-import { state } from "./state.js";
+import { state, can } from "./state.js";
 
-const MAX_AMOUNT = 10000000; // ₹1 crore per entry (matches firestore.rules)
+const MAX_AMOUNT = 10000000; // ₹1 crore per entry (the server checks this too)
 let L = null;
 
 export function cleanup() {
@@ -28,8 +25,12 @@ export function cleanup() {
 
 // ---- WhatsApp messages ----------------------------------------------------------------
 // Written to be read by a parent: polite, complete, and quotable to another guardian.
+function schoolName() {
+  return state.institution?.name || APP.name;
+}
+
 function guardianIntro() {
-  return `Dear Parent / Guardian,\n\nGreetings from ${APP.schoolName}.`;
+  return `Dear Parent / Guardian,\n\nGreetings from ${schoolName()}.`;
 }
 
 function studentLine(student) {
@@ -39,7 +40,7 @@ function studentLine(student) {
 }
 
 function guardianClose() {
-  return `\n\nPlease keep this message for your records. If anything looks incorrect, please contact the school office.\n\nWarm regards,\n${APP.schoolName}`;
+  return `\n\nPlease keep this message for your records. If anything looks incorrect, please contact the school office.\n\nWarm regards,\n${schoolName()}`;
 }
 
 export function txMessage(student, tx) {
@@ -82,68 +83,27 @@ export function balanceMessage(student) {
 
 // ---- The money write -------------------------------------------------------------------
 export async function addTransaction(studentId, { type, amount, note = "", reason = "" }) {
-  const now = new Date();
-  const date = todayStr(now);
-  const time = timeStr(now);
-
-  return runTransaction(db, async (t) => {
-    const sRef = doc(db, "students", studentId);
-    const mRef = doc(db, "meta", "summary");
-    const sSnap = await t.get(sRef);
-    const mSnap = await t.get(mRef);
-    if (!sSnap.exists()) throw new AppError("This student no longer exists.");
-    if (!mSnap.exists()) throw new AppError("The dashboard summary is missing. Reload the page and try again.");
-
-    const s = sSnap.data();
-    if (s.archived) throw new AppError("Archived students can't receive new entries. Restore the student first.");
-
-    const balance = Number(s.balance) || 0;
-    if (type === "withdraw" && amount > balance) {
-      throw new AppError(`Insufficient balance. Available: ${formatINR(balance)}.`);
-    }
-
-    const dep = Number(s.totalDeposits) || 0;
-    const wd = Number(s.totalWithdrawals) || 0;
-    const newBalance = type === "deposit" ? balance + amount : balance - amount;
-    const newDep = type === "deposit" ? dep + amount : dep;
-    const newWd = type === "withdraw" ? wd + amount : wd;
-
-    const txRef = doc(collection(sRef, "transactions"));
-    t.set(txRef, {
-      type, amount, note, reason,
-      balanceAfter: newBalance,
-      date, time,
-      createdAt: serverTimestamp(),
-      createdBy: state.user.uid,
-      createdByEmail: state.user.email,
-    });
-    t.update(sRef, {
-      balance: newBalance,
-      totalDeposits: newDep,
-      totalWithdrawals: newWd,
-      lastTxId: txRef.id,
-      updatedAt: serverTimestamp(),
-    });
-
-    const summary = { txCount: increment(1), updatedAt: serverTimestamp() };
-    if (type === "deposit") {
-      summary.totalDeposits = increment(amount);
-      summary.netBalance = increment(amount);
-      summary["depositsByDay.d" + date.replaceAll("-", "")] = increment(amount);
-    } else {
-      summary.totalWithdrawals = increment(amount);
-      summary.netBalance = increment(-amount);
-    }
-    t.update(mRef, summary);
-
-    return {
-      tx: {
-        id: txRef.id, type, amount, note, reason, balanceAfter: newBalance, date, time,
-        createdByEmail: state.user.email,
-      },
-      totals: { balance: newBalance, totalDeposits: newDep, totalWithdrawals: newWd },
-    };
+  const res = await rpc("record_transaction", {
+    p_student_id: studentId,
+    p_type: type,
+    p_amount: amount,
+    p_note: note,
+    p_reason: reason,
+    p_client_ref: uuid(),
   });
+  const tx = mapTx(res?.tx);
+  const totals = res?.totals
+    ? {
+        balance: Number(res.totals.balance) || 0,
+        totalDeposits: Number(res.totals.totalDeposits) || 0,
+        totalWithdrawals: Number(res.totals.totalWithdrawals) || 0,
+      }
+    : {
+        balance: tx ? tx.balanceAfter : 0,
+        totalDeposits: 0,
+        totalWithdrawals: 0,
+      };
+  return { tx, duplicate: !!res?.duplicate, totals };
 }
 
 // ---- Rendering ----------------------------------------------------------------------
@@ -152,6 +112,8 @@ function paintProfile() {
   const el = L.root.querySelector("#profile");
   const archived = !!s.archived;
   const waHref = waLink(s.phone, balanceMessage(s));
+  const canTx = can("record_transactions");
+  const canRegister = can("register_students");
 
   el.innerHTML = `
     ${archived ? `<div class="notice notice-warn" style="margin-bottom:1rem">${icon("archive", "w-4 h-4")} <b>Archived.</b> History is kept. Restore this student to record new deposits or withdrawals.</div>` : ""}
@@ -174,16 +136,17 @@ function paintProfile() {
           ${s.notes ? `<div class="sm:col-span-2"><dt class="stat-label">Notes</dt><dd style="white-space:pre-wrap">${esc(s.notes)}</dd></div>` : ""}
         </dl>
         <div class="flex flex-wrap gap-2" style="margin-top:1.4rem">
-          <button class="btn btn-pos" data-money="deposit" ${archived ? "disabled" : ""}>${icon("down", "w-4 h-4")} Deposit</button>
-          <button class="btn btn-neg" data-money="withdraw" ${archived ? "disabled" : ""}>${icon("up", "w-4 h-4")} Withdraw</button>
+          <button class="btn btn-pos" data-money="deposit" ${archived || !canTx ? "disabled" : ""}>${icon("down", "w-4 h-4")} Deposit</button>
+          <button class="btn btn-neg" data-money="withdraw" ${archived || !canTx ? "disabled" : ""}>${icon("up", "w-4 h-4")} Withdraw</button>
           <a class="btn btn-wa" href="${esc(waHref)}" target="_blank" rel="noopener noreferrer" title="Send the current account status">${icon("chat", "w-4 h-4")} WhatsApp</a>
           <a class="btn btn-ghost" href="#/reports?student=${esc(s.id)}">${icon("report", "w-4 h-4")} Report</a>
-          <button class="btn btn-ghost" data-act="pin">${icon("key", "w-4 h-4")} ${/^\d{4}$/.test(String(s.pin ?? "")) ? `PIN ${esc(s.pin)}` : "Create PIN"}</button>
+          ${canRegister ? `<button class="btn btn-ghost" data-act="pin">${icon("key", "w-4 h-4")} ${/^\d{4}$/.test(String(s.pin ?? "")) ? `PIN ${esc(s.pin)}` : "Create PIN"}</button>
           <button class="btn btn-ghost" data-act="edit">${icon("edit", "w-4 h-4")} Edit</button>
           ${archived
             ? `<button class="btn btn-ghost" data-act="restore">${icon("restore", "w-4 h-4")} Restore</button>`
-            : `<button class="btn btn-ghost" data-act="archive" style="color:var(--neg)">${icon("archive", "w-4 h-4")} Archive</button>`}
+            : `<button class="btn btn-ghost" data-act="archive" style="color:var(--neg)">${icon("archive", "w-4 h-4")} Archive</button>`}` : ""}
         </div>
+        ${!canTx && !archived ? `<p class="field-hint" style="margin-top:.7rem">Your account does not have permission to record transactions.</p>` : ""}
       </div>
 
       <div class="card card-pad hero-card" data-reveal>
@@ -253,7 +216,6 @@ async function loadHistory(reset) {
   const my = ++L.seq;
   if (reset) {
     L.items = [];
-    L.cursor = null;
     L.error = "";
     L.loading = true;
     paintLedger();
@@ -261,16 +223,19 @@ async function loadHistory(reset) {
     setBusy(L.root.querySelector("#tx-more button"), true, "Loading…");
   }
   try {
-    const cons = [orderBy("createdAt", "desc")];
-    if (L.cursor) cons.push(startAfter(L.cursor));
-    cons.push(limit(APP.pageSize + 1));
-    const snap = await getDocs(query(collection(db, "students", L.student.id, "transactions"), ...cons));
+    const from = reset ? 0 : L.items.length;
+    const { data, error } = await supabase
+      .from("transactions")
+      .select("*")
+      .eq("student_id", L.student.id)
+      .order("created_at", { ascending: false })
+      .range(from, from + APP.pageSize);
+    if (error) throw fail(error);
     if (!L || my !== L.seq || !L.ctx.alive()) return;
     L.loading = false;
-    L.hasMore = snap.docs.length > APP.pageSize;
-    const page = snap.docs.slice(0, APP.pageSize);
-    if (page.length) L.cursor = page[page.length - 1];
-    L.items.push(...page.map((d) => ({ id: d.id, ...d.data() })));
+    const rows = data || [];
+    L.hasMore = rows.length > APP.pageSize;
+    L.items.push(...rows.slice(0, APP.pageSize).map(mapTx));
     paintLedger();
   } catch (e) {
     if (!L || my !== L.seq) return;
@@ -320,7 +285,7 @@ function openMoney(type) {
           ? `<div><label class="label" for="m-note">Note (optional)</label><input id="m-note" class="input" maxlength="300" autocomplete="off" placeholder="e.g. Term 2 pocket money" /></div>`
           : `<div><label class="label" for="m-reason">Reason *</label><textarea id="m-reason" class="input" maxlength="300" placeholder="Why is this money being withdrawn?"></textarea><p class="field-error" data-err="reason"></p></div>`}
         <p class="field-hint">Recorded automatically: <b>${esc(fmtDate(todayStr(now)))}, ${esc(fmtTime(timeStr(now)))}</b></p>
-        <div class="notice">Entries can't be edited or deleted. If you make a mistake, add a correcting entry.</div>
+        <div class="notice">Entries can't be edited or deleted. If you make a mistake, ask an admin to reverse the entry.</div>
       </div>
       <p class="field-error" id="m-err" role="alert" style="margin-top:.7rem"></p>
       <div class="flex gap-2 justify-end" style="margin-top:1.1rem">
@@ -334,7 +299,7 @@ function openMoney(type) {
   amtInput.addEventListener("input", () => {
     amtInput.value = amtInput.value.replace(/[^\d]/g, "");
     const r = parseAmount(amtInput.value);
-    $("#m-preview").textContent = r.n ? formatINR(r.n) : " ";
+    $("#m-preview").textContent = r.n ? formatINR(r.n) : " ";
     $('[data-err="amt"]').textContent = "";
   });
 
@@ -409,15 +374,17 @@ function openMoney(type) {
 // ---- Page -----------------------------------------------------------------------------
 export async function render(root, ctx) {
   const id = decodeURIComponent(ctx.args[0] || "");
-  L = { root, ctx, student: null, items: [], cursor: null, hasMore: false, seq: 0, loading: false, error: "", shownBalance: null };
+  L = { root, ctx, student: null, items: [], hasMore: false, seq: 0, loading: false, error: "", shownBalance: null };
 
   root.innerHTML = `
     <div style="margin-bottom:1rem"><a class="btn btn-ghost btn-sm" href="#/students">${icon("back", "w-4 h-4")} Students</a></div>
     <div class="card card-pad"><div class="skel" style="height:1.6rem;width:40%"></div><div class="skel" style="height:6rem;margin-top:1rem"></div></div>`;
 
-  let snap;
+  let row;
   try {
-    snap = await getDoc(doc(db, "students", id));
+    const { data, error } = await supabase.from("students").select("*").eq("id", id).maybeSingle();
+    if (error) throw fail(error);
+    row = data;
   } catch (e) {
     if (!ctx.alive()) return;
     root.innerHTML = errorState(friendlyError(e));
@@ -426,14 +393,14 @@ export async function render(root, ctx) {
   }
   if (!ctx.alive()) return;
 
-  if (!snap.exists()) {
+  if (!row) {
     root.innerHTML = `<div class="card card-pad">${emptyState({
       iconName: "users", title: "Student not found", text: "This student may have been removed from the link you opened.",
       actionHtml: `<a class="btn btn-primary" href="#/students">Back to students</a>`,
     })}</div>`;
     return;
   }
-  L.student = { id: snap.id, ...snap.data() };
+  L.student = mapStudent(row);
 
   root.innerHTML = `
     <div style="margin-bottom:1rem"><a class="btn btn-ghost btn-sm" href="#/students${L.student.archived ? "?tab=archived" : ""}">${icon("back", "w-4 h-4")} Students</a></div>
@@ -458,7 +425,7 @@ export async function render(root, ctx) {
     if (act === "pin") {
       openPinDialog({ student: L.student, onSaved: (pin) => { L.student.pin = pin; paintProfile(); } });
     } else if (act === "edit") {
-      openStudentForm({ student: L.student, onSaved: (u) => { Object.assign(L.student, u); paintProfile(); paintLedger(); } });
+      openStudentForm({ student: L.student, onSaved: (u) => { if (u) Object.assign(L.student, u); paintProfile(); paintLedger(); } });
     } else if (act === "archive") {
       if (await archiveStudent(L.student)) { L.student.archived = true; paintProfile(); paintLedger(); }
     } else if (act === "restore") {

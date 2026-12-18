@@ -570,3 +570,18 @@ a.trow:hover, a.trow:focus-visible { background: var(--accent-soft); }
   .cf-open .cf-amt { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { .live-dot { animation: none; } }
+
+/* ---- SaaS additions (2026-12-18) ------------------------------------------- */
+#boot { display: grid; place-items: center; }
+.boot-mark {
+  width: 4.2rem; height: 4.2rem; border-radius: 1.3rem; display: grid; place-items: center;
+  font-family: Fraunces, serif; font-weight: 600; font-size: 1.6rem; color: #fff;
+  background: linear-gradient(135deg, #0f766e, #0e7490);
+  animation: bootPulse 1.4s ease-in-out infinite;
+}
+@keyframes bootPulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.06); opacity: .85; } }
+.auth-card { width: 100%; max-width: 30rem; }
+.activate-wrap { width: 100%; max-width: 40rem; }
+.code-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; word-break: break-all; background: var(--bg, #f4f5f8); border: 1px solid var(--line); border-radius: .6rem; padding: .6rem .75rem; }
+.link-row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 1rem; }

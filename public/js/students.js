@@ -1,116 +1,62 @@
 // Students: paginated list with search + class filter, add/edit form, archive/restore.
-// Students are NEVER hard-deleted. Archiving flips `archived`, keeps the ledger intact,
-// and adjusts the dashboard summary in the same atomic batch.
-import {
-  db, collection, doc, getDocs, updateDoc, query, where, orderBy, limit, startAfter,
-  writeBatch, runTransaction, serverTimestamp, increment,
-} from "./firebase.js";
+// Students are NEVER hard-deleted. Archiving keeps the ledger intact and updates
+// the dashboard summary on the server in the same database transaction.
+import { supabase, rpc, fetchAll, mapStudent, fail } from "./db.js";
 import { APP } from "./config.js";
 import { esc, formatINR, formatPhone, normalizePhone, debounce } from "./utils.js";
 import {
   icon, toast, openModal, confirmDialog, setBusy, skeletonLines, emptyState, errorState, friendlyError, staggerIn,
 } from "./ui.js";
-import { state } from "./state.js";
+import { state, can } from "./state.js";
 
 const clean = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
 
 // =============================================================================
-//  Student ID code — SA-001, SA-002 ...
-//  * Numbers come from meta/summary.studentSeq (atomically increased), so two
-//    admins can never hand out the same ID.
+//  Student ID code — <PREFIX>-001, <PREFIX>-002 ...
+//  * The prefix comes from the institution settings (default "SA").
+//  * The server assigns numbers atomically, so two admins can never hand out
+//    the same ID.
 //  * A code is set once and never changes, so CSV money imports always find the
 //    same student even if the name is edited later.
 // =============================================================================
-export const CODE_RE = /^SA-[0-9]{3,}$/;
+export const CODE_RE = /^[A-Z0-9]{2,6}-[0-9]{3,}$/;
+
+export function idPrefix() {
+  const p = String(state.settings?.idPrefix || "SA").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return p.length >= 2 ? p.slice(0, 6) : "SA";
+}
 
 export function formatCode(n) {
-  return "SA-" + String(n).padStart(3, "0");
+  return idPrefix() + "-" + String(n).padStart(3, "0");
 }
 
 export function codeNumber(code) {
-  const m = /^SA-0*(\d+)$/i.exec(String(code ?? "").trim());
+  const m = /-[0-9]*(\d+)$/.exec(String(code ?? "").trim());
   return m ? Number(m[1]) : 0;
 }
 
 /** Accepts "SA-001", "sa-1", "SA 001" or "SA001" and returns "SA-001". Else "". */
 export function normalizeCode(raw) {
   const s = String(raw ?? "").trim().toUpperCase().replace(/\s+/g, "");
-  const m = /^SA-?0*(\d+)$/.exec(s);
+  const m = /^([A-Z0-9]{2,6}?)-?0*([1-9]\d*)$/.exec(s);
   if (!m) return "";
-  const n = Number(m[1]);
-  return n >= 1 ? formatCode(n) : "";
+  return `${m[1]}-${String(Number(m[2])).padStart(3, "0")}`;
 }
+
+const gradeList = () => (Array.isArray(state.settings?.classes) ? state.settings.classes : []);
 
 /** Every student (active and archived), sorted by name A to Z. */
 export async function loadAllStudents() {
-  const all = [];
-  let cursor = null;
-  for (;;) {
-    const cons = [orderBy("nameLower"), limit(FETCH_PAGE)];
-    if (cursor) cons.push(startAfter(cursor));
-    const snap = await getDocs(query(collection(db, "students"), ...cons));
-    snap.docs.forEach((d) => all.push({ id: d.id, ...d.data() }));
-    if (snap.docs.length < FETCH_PAGE) break;
-    cursor = snap.docs[snap.docs.length - 1];
-  }
-  return all;
+  const rows = await fetchAll(() =>
+    supabase.from("students").select("*").order("name_lower", { ascending: true })
+  );
+  return rows.map(mapStudent);
 }
 
-/** Create one student with the next free ID in a single transaction. */
-async function createStudentWithCode(fields) {
-  const ref = doc(collection(db, "students"));
-  const mRef = doc(db, "meta", "summary");
-  let code = "";
-  await runTransaction(db, async (t) => {
-    const snap = await t.get(mRef);
-    if (!snap.exists()) throw new Error("The dashboard summary is missing. Reload the page and try again.");
-    const seq = Number(snap.data().studentSeq) || 0;
-    code = formatCode(seq + 1);
-    t.set(ref, {
-      ...fields,
-      code,
-      archived: false,
-      balance: 0,
-      totalDeposits: 0,
-      totalWithdrawals: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      createdBy: state.user.uid,
-    });
-    t.update(mRef, { studentSeq: seq + 1, totalStudents: increment(1), updatedAt: serverTimestamp() });
-  });
-  return { id: ref.id, code };
-}
-
-/** Give every student with no ID a code, in A to Z name order. Returns the count. */
-export async function assignMissingCodes(onProgress) {
-  const all = await loadAllStudents();
-  const missing = all
-    .filter((s) => !CODE_RE.test(String(s.code ?? "")))
-    .sort((a, b) => String(a.nameLower || a.name || "").localeCompare(String(b.nameLower || b.name || "")));
-  if (!missing.length) return 0;
-  const highest = all.reduce((m, s) => Math.max(m, codeNumber(s.code)), 0);
-  const mRef = doc(db, "meta", "summary");
-  // Reserve all the numbers first, so a new student added at the same time gets a later number.
-  const start = await runTransaction(db, async (t) => {
-    const snap = await t.get(mRef);
-    if (!snap.exists()) throw new Error("The dashboard summary is missing. Reload the page and try again.");
-    const cur = Math.max(Number(snap.data().studentSeq) || 0, highest);
-    t.update(mRef, { studentSeq: cur + missing.length, updatedAt: serverTimestamp() });
-    return cur;
-  });
-  let done = 0;
-  for (let i = 0; i < missing.length; i += 400) {
-    const chunk = missing.slice(i, i + 400);
-    const batch = writeBatch(db);
-    chunk.forEach((s, j) => {
-      batch.update(doc(db, "students", s.id), { code: formatCode(start + i + j + 1), updatedAt: serverTimestamp() });
-    });
-    await batch.commit();
-    done += chunk.length;
-    onProgress?.(done, missing.length);
-  }
-  return missing.length;
+/** Give every student with no ID a code on the server, in A to Z name order. */
+export async function assignMissingCodes() {
+  const res = await rpc("assign_missing_codes", { p_institution: state.institution.id });
+  return Number(res?.count) || 0;
 }
 
 // =============================================================================
@@ -169,11 +115,7 @@ export function openPinDialog({ student, onSaved } = {}) {
   async function save(value, btn) {
     setBusy(btn, true, "Saving…");
     try {
-      await updateDoc(doc(db, "students", student.id), {
-        pin: value,
-        pinSetAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await rpc("set_student_pin", { p_student_id: student.id, p_pin: value });
       close();
       toast(value ? `PIN ${value} saved for ${student.name}.` : `PIN removed for ${student.name}.`, "success");
       onSaved?.(value);
@@ -213,25 +155,23 @@ async function createPinsForAll(btn) {
   if (!ok) return;
   setBusy(btn, true, "Creating…");
   try {
-    const snap = await getDocs(query(collection(db, "students"), where("archived", "==", false)));
-    const used = new Set(snap.docs.map((d) => d.data().pin).filter((p) => PIN_RE.test(String(p ?? ""))));
-    const need = snap.docs.filter((d) => !PIN_RE.test(String(d.data().pin ?? "")));
+    const rows = await fetchAll(() =>
+      supabase.from("students").select("*").eq("archived", false)
+    );
+    const active = rows.map(mapStudent);
+    const used = new Set(active.map((s) => s.pin).filter((p) => PIN_RE.test(String(p ?? ""))));
+    const need = active.filter((s) => !PIN_RE.test(String(s.pin ?? "")));
     if (!need.length) {
       toast("Every student already has a PIN.", "info");
+      setBusy(btn, false);
       return;
     }
-    let batch = writeBatch(db);
-    let queued = 0;
-    for (const d of need) {
-      batch.update(doc(db, "students", d.id), {
-        pin: newPin(used),
-        pinSetAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      if (++queued === 400) { await batch.commit(); batch = writeBatch(db); queued = 0; }
+    let done = 0;
+    for (const s of need) {
+      await rpc("set_student_pin", { p_student_id: s.id, p_pin: newPin(used) });
+      done++;
     }
-    if (queued) await batch.commit();
-    toast(`${need.length} PIN${need.length === 1 ? "" : "s"} created.`, "success");
+    toast(`${done} PIN${done === 1 ? "" : "s"} created.`, "success");
     load(true);
   } catch (e) {
     console.error(e);
@@ -262,7 +202,7 @@ export function openStudentForm({ student = null, onSaved } = {}) {
         <div>
           <label class="label" for="f-grade">Class / grade</label>
           <input id="f-grade" class="input" value="${esc(v.grade)}" maxlength="40" list="grade-options" autocomplete="off" placeholder="e.g. 5 or 7-B" />
-          <datalist id="grade-options">${APP.grades.map((g) => `<option value="${esc(g)}"></option>`).join("")}</datalist>
+          <datalist id="grade-options">${gradeList().map((g) => `<option value="${esc(g)}"></option>`).join("")}</datalist>
           <p class="field-error" data-err="grade"></p>
         </div>
         <div>
@@ -325,17 +265,22 @@ export function openStudentForm({ student = null, onSaved } = {}) {
     const btn = $("#stu-save");
     setBusy(btn, true, "Saving…");
     try {
-      const fields = { name, nameLower: name.toLowerCase(), grade, parentName, phone: ph.value, notes };
+      const fields = { name, grade, parent_name: parentName, phone: ph.value, notes };
       if (editing) {
-        await updateDoc(doc(db, "students", student.id), { ...fields, updatedAt: serverTimestamp() });
+        const row = await rpc("update_student", { p_student_id: student.id, p_fields: fields });
+        const saved = mapStudent(row);
         close();
         toast("Student updated.", "success");
-        onSaved?.({ ...student, ...fields });
+        onSaved?.(saved || { ...student, ...fields });
       } else {
-        const res = await createStudentWithCode(fields);
+        const row = await rpc("create_student", {
+          p_institution: state.institution.id,
+          p_fields: fields,
+        });
+        const saved = mapStudent(row);
         close();
-        toast(`${name} added as ${res.code}.`, "success");
-        onSaved?.({ id: res.id, ...fields, code: res.code, archived: false, balance: 0, totalDeposits: 0, totalWithdrawals: 0 });
+        toast(`${name} added as ${saved?.code || ""}.`, "success");
+        onSaved?.(saved);
       }
     } catch (err) {
       console.error(err);
@@ -346,7 +291,7 @@ export function openStudentForm({ student = null, onSaved } = {}) {
 }
 
 // =============================================================================
-//  Archive / restore (batched with the dashboard summary)
+//  Archive / restore (server updates the dashboard summary in the same transaction)
 // =============================================================================
 export async function archiveStudent(student) {
   const ok = await confirmDialog({
@@ -357,14 +302,7 @@ export async function archiveStudent(student) {
   });
   if (!ok) return false;
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, "students", student.id), { archived: true, updatedAt: serverTimestamp() });
-    batch.update(doc(db, "meta", "summary"), {
-      totalStudents: increment(-1),
-      archivedStudents: increment(1),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
+    await rpc("set_student_archived", { p_student_id: student.id, p_archived: true });
     toast(`${student.name} archived.`, "success");
     return true;
   } catch (e) {
@@ -376,14 +314,7 @@ export async function archiveStudent(student) {
 
 export async function restoreStudent(student) {
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, "students", student.id), { archived: false, updatedAt: serverTimestamp() });
-    batch.update(doc(db, "meta", "summary"), {
-      totalStudents: increment(1),
-      archivedStudents: increment(-1),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
+    await rpc("set_student_archived", { p_student_id: student.id, p_archived: false });
     toast(`${student.name} restored.`, "success");
     return true;
   } catch (e) {
@@ -401,8 +332,6 @@ let S = null;
 export function cleanup() {
   S = null;
 }
-
-const FETCH_PAGE = 500;
 
 /**
  * Case-insensitive search anywhere in the text (not only the start).
@@ -425,23 +354,17 @@ function matches(s, q, grade) {
 }
 
 /** Read every student of the current tab once, then search and filter in the browser. */
-async function fetchAll(tab, my) {
-  const all = [];
-  let cursor = null;
-  for (;;) {
-    const cons = [where("archived", "==", tab === "archived"), orderBy("nameLower"), limit(FETCH_PAGE)];
-    if (cursor) cons.push(startAfter(cursor));
-    const snap = await getDocs(query(collection(db, "students"), ...cons));
-    if (!S || my !== S.seq || !S.ctx.alive()) return null;
-    snap.docs.forEach((d) => all.push({ id: d.id, ...d.data() }));
-    if (snap.docs.length < FETCH_PAGE) break;
-    cursor = snap.docs[snap.docs.length - 1];
-  }
-  return all;
+async function fetchTab(tab, my) {
+  const rows = await fetchAll(() =>
+    supabase.from("students").select("*").eq("archived", tab === "archived").order("name_lower", { ascending: true })
+  );
+  if (!S || my !== S.seq || !S.ctx.alive()) return null;
+  return rows.map(mapStudent);
 }
 
 function rowHtml(s) {
   const archived = S.tab === "archived";
+  const canRegister = can("register_students");
   return `<div class="srow" data-id="${esc(s.id)}" role="link" tabindex="0" aria-label="Open ${esc(s.name)}">
     <div style="min-width:0">
       <div class="font-medium truncate">${esc(s.name)} <span class="text-muted money" style="font-size:.72rem;font-weight:500">${esc(s.code || "")}</span></div>
@@ -453,11 +376,11 @@ function rowHtml(s) {
     <div class="hidden md:block money" style="font-size:.88rem">${esc(formatPhone(s.phone))}</div>
     <div class="money font-semibold" style="text-align:right">${formatINR(s.balance)}</div>
     <div class="flex justify-end gap-1">
-      <button class="icon-btn" data-act="pin" aria-label="${hasPin(s) ? `Change PIN for ${esc(s.name)}` : `Create PIN for ${esc(s.name)}`}" title="${hasPin(s) ? `PIN ${esc(s.pin)} · click to change` : "Create PIN"}">${icon("key", "w-4 h-4")}</button>
+      ${canRegister ? `<button class="icon-btn" data-act="pin" aria-label="${hasPin(s) ? `Change PIN for ${esc(s.name)}` : `Create PIN for ${esc(s.name)}`}" title="${hasPin(s) ? `PIN ${esc(s.pin)} · click to change` : "Create PIN"}">${icon("key", "w-4 h-4")}</button>
       <button class="icon-btn" data-act="edit" aria-label="Edit ${esc(s.name)}" title="Edit">${icon("edit", "w-4 h-4")}</button>
       ${archived
         ? `<button class="icon-btn" data-act="restore" aria-label="Restore ${esc(s.name)}" title="Restore">${icon("restore", "w-4 h-4")}</button>`
-        : `<button class="icon-btn danger" data-act="archive" aria-label="Archive ${esc(s.name)}" title="Archive">${icon("archive", "w-4 h-4")}</button>`}
+        : `<button class="icon-btn danger" data-act="archive" aria-label="Archive ${esc(s.name)}" title="Archive">${icon("archive", "w-4 h-4")}</button>`}` : ""}
     </div>
   </div>`;
 }
@@ -482,6 +405,7 @@ function paint({ skeleton = false, error = "" } = {}) {
   }
   if (!S.items.length) {
     const filtered = S.q || S.grade;
+    const canRegister = can("register_students");
     list.innerHTML = emptyState(
       filtered
         ? { iconName: "search", title: "No matching students", text: "Try a different name, ID, number or class. Search matches the text anywhere in the name, ID, parent name, phone or class, in any case." }
@@ -490,8 +414,10 @@ function paint({ skeleton = false, error = "" } = {}) {
           : {
               iconName: "users",
               title: "No students yet",
-              text: "Add your first student, or import a whole class from a CSV file.",
-              actionHtml: `<div class="flex gap-2 justify-center flex-wrap"><button class="btn btn-primary" data-add>${icon("plus", "w-4 h-4")} Add student</button><a class="btn btn-ghost" href="#/import">${icon("upload", "w-4 h-4")} Import CSV</a></div>`,
+              text: canRegister ? "Add your first student, or import a whole class from a CSV file." : "Ask an admin to add students.",
+              actionHtml: canRegister
+                ? `<div class="flex gap-2 justify-center flex-wrap"><button class="btn btn-primary" data-add>${icon("plus", "w-4 h-4")} Add student</button><a class="btn btn-ghost" href="#/import">${icon("upload", "w-4 h-4")} Import CSV</a></div>`
+                : "",
             }
     );
     list.querySelector("[data-add]")?.addEventListener("click", addStudent);
@@ -505,7 +431,7 @@ function paint({ skeleton = false, error = "" } = {}) {
     S.items.map(rowHtml).join("");
   count.textContent = S.hasMore
     ? `Showing ${S.items.length} of ${S.matches.length} students`
-    : `Showing ${S.items.length}${S.hasMore ? "+" : ""} student${S.items.length === 1 ? "" : "s"}`;
+    : `Showing ${S.items.length} student${S.items.length === 1 ? "" : "s"}`;
   more.hidden = !S.hasMore;
   setBusy(more.querySelector("button"), false);
 }
@@ -524,7 +450,7 @@ async function load(reset) {
   }
   try {
     if (!S.all) {
-      const all = await fetchAll(S.tab, my);
+      const all = await fetchTab(S.tab, my);
       if (!all || !S || my !== S.seq) return;
       S.all = all;
     }
@@ -555,6 +481,8 @@ export async function render(root, ctx) {
     tab: ctx.params.get("tab") === "archived" ? "archived" : "active",
     q: "", grade: "", items: [], matches: [], all: null, visible: APP.pageSize, hasMore: false,
   };
+  const canRegister = can("register_students");
+  const grades = gradeList();
 
   root.innerHTML = `
     <div class="flex items-end justify-between gap-3 flex-wrap" style="margin-bottom:1.1rem">
@@ -563,9 +491,9 @@ export async function render(root, ctx) {
         <p class="text-muted" style="font-size:.85rem" id="stu-count"></p>
       </div>
       <div class="flex gap-2 flex-wrap justify-end">
-        <button class="btn btn-ghost" id="stu-pins">${icon("key", "w-4 h-4")} <span class="hidden sm:inline">Create PINs for all</span><span class="sm:hidden">PINs</span></button>
+        ${canRegister ? `<button class="btn btn-ghost" id="stu-pins">${icon("key", "w-4 h-4")} <span class="hidden sm:inline">Create PINs for all</span><span class="sm:hidden">PINs</span></button>
         <a class="btn btn-ghost" href="#/import">${icon("upload", "w-4 h-4")} <span class="hidden sm:inline">Import CSV</span><span class="sm:hidden">Import</span></a>
-        <button class="btn btn-primary" id="stu-add">${icon("plus", "w-4 h-4")} Add student</button>
+        <button class="btn btn-primary" id="stu-add">${icon("plus", "w-4 h-4")} Add student</button>` : ""}
       </div>
     </div>
 
@@ -581,7 +509,7 @@ export async function render(root, ctx) {
         </div>
         <div style="width:100%;max-width:11rem" class="md:w-44">
           <input id="stu-grade" class="input" list="grade-filter-options" placeholder="Class filter" autocomplete="off" aria-label="Filter by class" />
-          <datalist id="grade-filter-options">${APP.grades.map((g) => `<option value="${esc(g)}"></option>`).join("")}</datalist>
+          <datalist id="grade-filter-options">${grades.map((g) => `<option value="${esc(g)}"></option>`).join("")}</datalist>
         </div>
       </div>
       <div id="stu-list" aria-live="polite"></div>
@@ -590,8 +518,8 @@ export async function render(root, ctx) {
       </div>
     </div>`;
 
-  root.querySelector("#stu-add").addEventListener("click", addStudent);
-  root.querySelector("#stu-pins").addEventListener("click", (e) => createPinsForAll(e.currentTarget));
+  root.querySelector("#stu-add")?.addEventListener("click", addStudent);
+  root.querySelector("#stu-pins")?.addEventListener("click", (e) => createPinsForAll(e.currentTarget));
 
   root.querySelectorAll("[data-tab]").forEach((b) =>
     b.addEventListener("click", () => {
@@ -644,7 +572,7 @@ export async function render(root, ctx) {
       openStudentForm({
         student: item,
         onSaved: (u) => {
-          Object.assign(item, u);
+          if (u) Object.assign(item, u);
           paint();
         },
       });
@@ -668,7 +596,7 @@ export async function render(root, ctx) {
 
   await load(true);
 
-  if (ctx.params.get("add") && ctx.alive()) {
+  if (ctx.params.get("add") && ctx.alive() && canRegister) {
     history.replaceState(null, "", "#/students"); // don't re-open on refresh
     addStudent();
   }

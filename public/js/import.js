@@ -7,22 +7,19 @@
 // No "amount" column means new students.
 // Choose file -> every row is checked and previewed -> bad rows are flagged and
 // skipped -> valid rows are saved. Nothing is saved until the admin confirms.
-import {
-  db, collection, doc, getDoc, getDocs, query, orderBy, limit, startAfter,
-  runTransaction, serverTimestamp, increment,
-} from "./firebase.js";
+import { rpc } from "./db.js";
 import { esc, normalizePhone, formatPhone, downloadFile, toCSV, formatNumber, formatINR } from "./utils.js";
 import { icon, toast, confirmDialog, setBusy, friendlyError } from "./ui.js";
-import { state } from "./state.js";
+import { state, can } from "./state.js";
 import { addTransaction } from "./ledger.js";
 import {
-  CODE_RE, formatCode, codeNumber, normalizeCode, loadAllStudents, assignMissingCodes,
+  CODE_RE, formatCode, codeNumber, normalizeCode, loadAllStudents, assignMissingCodes, idPrefix,
 } from "./students.js";
 
-const BATCH_SIZE = 200; // students per commit (Firestore allows 500 writes per batch)
+const BATCH_SIZE = 500; // students per server call (the server accepts up to 1000)
 const MAX_ROWS = 2000;
 const MAX_FILE = 2 * 1024 * 1024;
-const MAX_AMOUNT = 10000000; // ₹1 crore per entry, same as manual entry and the rules
+const MAX_AMOUNT = 10000000; // ₹1 crore per entry, same as manual entry and the server
 
 const STUDENT_SAMPLE = [
   ["name", "class", "parent_name", "parent_whatsapp", "notes"],
@@ -130,7 +127,7 @@ function parseMoneyRows(rows, map, kind, byCode) {
 
     let student = null;
     if (!rawCode) errors.push("Student ID is missing");
-    else if (!code) errors.push(`Student ID "${rawCode}" is not valid (example: SA-001)`);
+    else if (!code) errors.push(`Student ID "${rawCode}" is not valid (example: ${idPrefix()}-001)`);
     else {
       student = byCode.get(code) || null;
       if (!student) errors.push(`No student with ID ${code}`);
@@ -214,6 +211,7 @@ export async function render(root, ctx) {
   let rows = [];
   let kind = "students"; // students | add | deduct
   let uploading = false;
+  const prefix = idPrefix();
 
   root.innerHTML = `
     <div class="flex items-end justify-between gap-3 flex-wrap" style="margin-bottom:1.1rem">
@@ -256,11 +254,11 @@ export async function render(root, ctx) {
       </div>
       <ul class="text-muted" style="font-size:.82rem;margin-top:1rem;padding-left:1.1rem;list-style:disc;line-height:1.7">
         <li>The header row chooses the import: an <b>amount</b> column means money. An extra <b>reason</b> column means deduction. No <b>amount</b> column means new students.</li>
-        <li>Money rows find the student by <b>student_id</b> (like SA-001). The <b>student_name</b> must match that ID.</li>
+        <li>Money rows find the student by <b>student_id</b> (like ${esc(prefix)}-001). The <b>student_name</b> must match that ID.</li>
         <li>Deductions need a reason (3 to 300 characters) and can't be more than the student's balance. Amounts are whole rupees only.</li>
         <li>Red rows have problems and are skipped. Good rows in the same file are still imported.</li>
         <li>Money entries get today's date and the time of import. They can't be edited or deleted later.</li>
-        <li>New students get the next free ID (SA-001, SA-002 …) automatically.</li>
+        <li>New students get the next free ID (${esc(prefix)}-001, ${esc(prefix)}-002 …) automatically.</li>
         <li>Phone numbers are cleaned automatically: spaces, dashes and a leading 0 are removed and <b>+91</b> is added.</li>
       </ul>
     </div>
@@ -292,6 +290,7 @@ export async function render(root, ctx) {
   async function refreshIdCard() {
     const card = $("#id-card");
     if (!card) return;
+    if (!can("register_students")) { card.hidden = true; return; }
     let all;
     try {
       all = await loadAllStudents();
@@ -308,7 +307,7 @@ export async function render(root, ctx) {
       <div class="flex items-center justify-between gap-3 flex-wrap">
         <div>
           <div class="font-display" style="font-size:1.05rem;font-weight:600">Student IDs</div>
-          <p class="text-muted" style="font-size:.84rem;margin-top:.2rem">${formatNumber(missing.length)} student${missing.length === 1 ? " has" : "s have"} no ID yet. Create IDs gives each one a code like SA-001, in A to Z name order. Money imports use these IDs.</p>
+          <p class="text-muted" style="font-size:.84rem;margin-top:.2rem">${formatNumber(missing.length)} student${missing.length === 1 ? " has" : "s have"} no ID yet. Create IDs gives each one a code like ${esc(idPrefix())}-001, in A to Z name order. Money imports use these IDs.</p>
         </div>
         <button class="btn btn-primary" id="make-ids">${icon("key", "w-4 h-4")} Create IDs</button>
       </div>`;
@@ -328,12 +327,7 @@ export async function render(root, ctx) {
       .filter((s) => !CODE_RE.test(String(s.code ?? "")))
       .sort((a, b) => String(a.nameLower || a.name || "").localeCompare(String(b.nameLower || b.name || "")));
     if (!missing.length) return refreshIdCard();
-    let start = all.reduce((m, s) => Math.max(m, codeNumber(s.code)), 0);
-    try {
-      const mSnap = await getDoc(doc(db, "meta", "summary"));
-      if (mSnap.exists()) start = Math.max(start, Number(mSnap.data().studentSeq) || 0);
-    } catch (e) { console.error(e); }
-    if (!ctx.alive()) return;
+    const start = all.reduce((m, s) => Math.max(m, codeNumber(s.code)), 0);
     const list = missing.slice(0, 8).map((s, i) => `<div>${esc(formatCode(start + i + 1))} &rarr; ${esc(s.name)}</div>`).join("");
     const ok = await confirmDialog({
       title: `Create ${formatNumber(missing.length)} student ID${missing.length === 1 ? "" : "s"}?`,
@@ -507,9 +501,10 @@ export async function render(root, ctx) {
   }
 
   async function startStudentImport(good) {
+    const p = idPrefix();
     const ok = await confirmDialog({
       title: `Import ${formatNumber(good.length)} students?`,
-      message: `They will be added to the shared student list with a ₹0 balance. Each one gets the next free student ID (SA-001, SA-002 …).${rows.length - good.length ? ` ${formatNumber(rows.length - good.length)} invalid row(s) will be skipped.` : ""}`,
+      message: `They will be added to the shared student list with a ₹0 balance. Each one gets the next free student ID (${p}-001, ${p}-002 …).${rows.length - good.length ? ` ${formatNumber(rows.length - good.length)} invalid row(s) will be skipped.` : ""}`,
       confirmText: "Import now",
     });
     if (!ok) return;
@@ -521,38 +516,15 @@ export async function render(root, ctx) {
     $("#progress").hidden = false;
     const bar = $("#bar");
     const ptext = $("#ptext");
-    const mRef = doc(db, "meta", "summary");
 
     let done = 0;
     try {
       for (let i = 0; i < good.length; i += BATCH_SIZE) {
         const chunk = good.slice(i, i + BATCH_SIZE);
-        const refs = chunk.map(() => doc(collection(db, "students")));
-        await runTransaction(db, async (t) => {
-          const snap = await t.get(mRef);
-          if (!snap.exists()) throw new Error("The dashboard summary is missing. Reload the page and try again.");
-          const seq = Number(snap.data().studentSeq) || 0;
-          refs.forEach((ref, j) => {
-            const r = chunk[j];
-            t.set(ref, {
-              name: r.name,
-              nameLower: r.name.toLowerCase(),
-              grade: r.grade,
-              parentName: r.parentName,
-              phone: r.phone,
-              notes: r.notes,
-              code: formatCode(seq + 1 + j),
-              archived: false,
-              balance: 0,
-              totalDeposits: 0,
-              totalWithdrawals: 0,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-              createdBy: state.user.uid,
-            });
-          });
-          t.update(mRef, { studentSeq: seq + chunk.length, totalStudents: increment(chunk.length), updatedAt: serverTimestamp() });
-        });
+        const payload = chunk.map((r) => ({
+          name: r.name, grade: r.grade, parent_name: r.parentName, phone: r.phone, notes: r.notes,
+        }));
+        await rpc("import_students", { p_institution: state.institution.id, p_rows: payload });
         done += chunk.length;
         if (ctx.alive()) {
           bar.style.width = Math.round((done / good.length) * 100) + "%";
