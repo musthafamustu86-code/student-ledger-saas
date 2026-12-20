@@ -83,11 +83,11 @@ function openLicenceDialog(inst, onSaved) {
         </div>
         <div>
           <label class="label" for="lic-students">Max students</label>
-          <input id="lic-students" class="input money" inputmode="numeric" value="${esc(String(inst.licence_max_students || 200))}" />
+          <input id="lic-students" class="input money" inputmode="numeric" value="${esc(String(inst.licence_max_students || 1000))}" />
         </div>
         <div>
           <label class="label" for="lic-staff">Max staff</label>
-          <input id="lic-staff" class="input money" inputmode="numeric" value="${esc(String(inst.licence_max_staff || 5))}" />
+          <input id="lic-staff" class="input money" inputmode="numeric" value="${esc(String(inst.licence_max_staff || 50))}" />
         </div>
       </div>
       <div style="margin-top:.9rem">
@@ -258,11 +258,11 @@ export async function render(root, ctx) {
           </div>
           <div>
             <label class="label" for="t-students">Max students</label>
-            <input id="t-students" class="input money" inputmode="numeric" value="200" />
+            <input id="t-students" class="input money" inputmode="numeric" value="1000" />
           </div>
           <div>
             <label class="label" for="t-staff">Max staff</label>
-            <input id="t-staff" class="input money" inputmode="numeric" value="5" />
+            <input id="t-staff" class="input money" inputmode="numeric" value="50" />
           </div>
           <div>
             <label class="label" for="t-hours">Link valid (hours)</label>

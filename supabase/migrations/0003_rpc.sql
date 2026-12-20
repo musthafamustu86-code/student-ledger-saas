@@ -863,8 +863,8 @@ end $$;
 create or replace function public.superadmin_create_token(
   p_licence_type text,
   p_duration_days integer default null,
-  p_max_students integer default 200,
-  p_max_staff integer default 5,
+  p_max_students integer default 1000,
+  p_max_staff integer default 50,
   p_expires_hours integer default 72
 ) returns jsonb
 language plpgsql security definer set search_path = '' as $$
@@ -1044,7 +1044,7 @@ end $$;
 
 create or replace function public.superadmin_assign_licence(
   p_institution_id uuid, p_type text, p_duration_days integer default null,
-  p_max_students integer default 200, p_max_staff integer default 5, p_notes text default ''
+     p_max_students integer default 1000, p_max_staff integer default 50, p_notes text default ''
 ) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare

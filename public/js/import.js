@@ -105,7 +105,7 @@ function parseRows(rows, map) {
 function parseImportAmount(raw) {
   const s = String(raw ?? "").replace(/[,\s₹]/g, "");
   if (!s) return { err: "Amount is missing" };
-  if (!/^\d+$/.test(s)) return { err: "Amount must be whole rupees only (no decimals or symbols)" };
+  if (!/^\d+(\.\d{1,2})?$/.test(s)) return { err: "Amount must be rupees with up to 2 decimals (example: 150 or 150.50)" };
   const n = Number(s);
   if (n <= 0) return { err: "Amount must be greater than zero" };
   if (n > MAX_AMOUNT) return { err: `Amount is too large (maximum ${formatINR(MAX_AMOUNT)} per entry)` };
@@ -255,7 +255,7 @@ export async function render(root, ctx) {
       <ul class="text-muted" style="font-size:.82rem;margin-top:1rem;padding-left:1.1rem;list-style:disc;line-height:1.7">
         <li>The header row chooses the import: an <b>amount</b> column means money. An extra <b>reason</b> column means deduction. No <b>amount</b> column means new students.</li>
         <li>Money rows find the student by <b>student_id</b> (like ${esc(prefix)}-001). The <b>student_name</b> must match that ID.</li>
-        <li>Deductions need a reason (3 to 300 characters) and can't be more than the student's balance. Amounts are whole rupees only.</li>
+        <li>Deductions need a reason (3 to 300 characters) and can't be more than the student's balance. Amounts can have up to 2 decimals (example: 150.50).</li>
         <li>Red rows have problems and are skipped. Good rows in the same file are still imported.</li>
         <li>Money entries get today's date and the time of import. They can't be edited or deleted later.</li>
         <li>New students get the next free ID (${esc(prefix)}-001, ${esc(prefix)}-002 …) automatically.</li>

@@ -142,8 +142,8 @@ create table public.licences (
   type           text not null check (type in ('trial', 'monthly', 'yearly', 'lifetime', 'custom')),
   starts_at      timestamptz not null default now(),
   expires_at     timestamptz,
-  max_students   integer not null default 200 check (max_students > 0),
-  max_staff      integer not null default 5 check (max_staff > 0),
+  max_students   integer not null default 1000 check (max_students > 0),
+  max_staff      integer not null default 50 check (max_staff > 0),
   notes          text not null default '' check (char_length(notes) <= 500),
   created_by     uuid,
   created_at     timestamptz not null default now(),
@@ -169,8 +169,8 @@ create table public.activation_tokens (
   token_hash       text not null unique,
   licence_type     text not null check (licence_type in ('trial', 'monthly', 'yearly', 'lifetime', 'custom')),
   duration_days    integer check (duration_days is null or duration_days > 0),
-  max_students     integer not null default 200 check (max_students > 0),
-  max_staff        integer not null default 5 check (max_staff > 0),
+  max_students     integer not null default 1000 check (max_students > 0),
+  max_staff        integer not null default 50 check (max_staff > 0),
   token_expires_at timestamptz not null,
   used_at          timestamptz,
   used_institution_id uuid references public.institutions(id) on delete restrict,
@@ -1262,8 +1262,8 @@ end $$;
 create or replace function public.superadmin_create_token(
   p_licence_type text,
   p_duration_days integer default null,
-  p_max_students integer default 200,
-  p_max_staff integer default 5,
+  p_max_students integer default 1000,
+  p_max_staff integer default 50,
   p_expires_hours integer default 72
 ) returns jsonb
 language plpgsql security definer set search_path = '' as $$
@@ -1443,7 +1443,7 @@ end $$;
 
 create or replace function public.superadmin_assign_licence(
   p_institution_id uuid, p_type text, p_duration_days integer default null,
-  p_max_students integer default 200, p_max_staff integer default 5, p_notes text default ''
+     p_max_students integer default 1000, p_max_staff integer default 50, p_notes text default ''
 ) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -1522,6 +1522,13 @@ begin
     jsonb_build_object('payment_id', v_row.id, 'amount', p_amount));
   return to_jsonb(v_row);
 end $$;
+
+-- ---- Table permissions ------------------------------------------------------
+-- RLS still filters rows; these grants only let the role reach the table.
+-- Writes go through SECURITY DEFINER RPCs, so authenticated only needs SELECT.
+grant usage on schema public to authenticated, service_role;
+grant select on all tables in schema public to authenticated;
+grant all on all tables in schema public to service_role;
 
 -- ---- Function permissions ----------------------------------------------------
 -- Nothing in public is callable by anonymous users, except token validation.

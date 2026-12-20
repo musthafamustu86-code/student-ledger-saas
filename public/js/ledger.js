@@ -106,6 +106,89 @@ export async function addTransaction(studentId, { type, amount, note = "", reaso
   return { tx, duplicate: !!res?.duplicate, totals };
 }
 
+export async function reverseTransaction(txId, reason) {
+  const res = await rpc("reverse_transaction", {
+    p_tx_id: txId,
+    p_reason: reason,
+    p_client_ref: uuid(),
+  });
+  const tx = mapTx(res?.tx);
+  const totals = res?.totals
+    ? {
+        balance: Number(res.totals.balance) || 0,
+        totalDeposits: Number(res.totals.totalDeposits) || 0,
+        totalWithdrawals: Number(res.totals.totalWithdrawals) || 0,
+      }
+    : null;
+  return { tx, duplicate: !!res?.duplicate, totals };
+}
+
+function openReverseDialog(tx) {
+  const s = L.student;
+  const { el, close } = openModal(`
+    <form id="reverse-form" novalidate>
+      <div class="flex items-start justify-between" style="margin-bottom:.4rem">
+        <h3 class="modal-title">Reverse entry</h3>
+        <button type="button" class="icon-btn" data-close aria-label="Close">${icon("x")}</button>
+      </div>
+      <p class="text-muted" style="font-size:.88rem;margin-bottom:1rem">
+        This creates a new opposite entry. The original stays in the history.
+      </p>
+      <div class="space-y-4">
+        <div class="notice">
+          <b>${tx.type === "deposit" ? "Deposit" : "Withdrawal"}</b> of ${formatINR(tx.amount)} on ${esc(fmtDate(tx.date))}.
+        </div>
+        <div>
+          <label class="label" for="r-reason">Reason for reversal *</label>
+          <textarea id="r-reason" class="input" maxlength="300" placeholder="Why is this entry being reversed?"></textarea>
+          <p class="field-error" data-err="reason"></p>
+        </div>
+        <div class="notice notice-warn">This cannot be undone. The balance will change by ${formatINR(tx.amount)}.</div>
+      </div>
+      <p class="field-error" id="r-err" role="alert" style="margin-top:.7rem"></p>
+      <div class="flex gap-2 justify-end" style="margin-top:1.1rem">
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-neg-solid" id="r-submit">Reverse entry</button>
+      </div>
+    </form>`);
+
+  const $ = (q) => el.querySelector(q);
+  $("#reverse-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const reasonErr = $('[data-err="reason"]');
+    reasonErr.textContent = "";
+    $("#r-err").textContent = "";
+    const reason = $("#r-reason").value.trim();
+    if (reason.length < 3) { reasonErr.textContent = "A reason is required (at least 3 characters)."; return; }
+
+    const confirmed = await confirmDialog({
+      title: "Confirm reversal",
+      message: `Reverse the ${tx.type === "deposit" ? "deposit" : "withdrawal"} of <b>${formatINR(tx.amount)}</b>? A new opposite entry will be added.`,
+      confirmText: "Yes, reverse it",
+      tone: "danger",
+    });
+    if (!confirmed) return;
+
+    const btn = $("#r-submit");
+    setBusy(btn, true, "Reversing…");
+    const before = L.student.balance;
+    try {
+      const res = await reverseTransaction(tx.id, reason);
+      if (res.duplicate) { toast("This entry was already reversed.", "info"); close(); return; }
+      Object.assign(L.student, res.totals);
+      if (res.tx) L.items.unshift(res.tx);
+      paintProfile();
+      paintLedger();
+      toast("Entry reversed.", "success");
+      close();
+    } catch (err) {
+      console.error(err);
+      setBusy(btn, false);
+      $("#r-err").textContent = friendlyError(err);
+    }
+  });
+}
+
 // ---- Rendering ----------------------------------------------------------------------
 function paintProfile() {
   const s = L.student;
@@ -163,16 +246,27 @@ function paintProfile() {
   L.shownBalance = s.balance;
 }
 
-function txRow(t, isNew = false) {
+function txRow(t, isNew = false, reversedIds = new Set()) {
   const dep = t.type === "deposit";
   const detail = dep ? t.note || "" : t.reason || "";
   const href = waLink(L.student.phone, txMessage(L.student, t));
+  const alreadyReversed = reversedIds.has(t.id);
+  const isReversal = !!t.reversalOf;
+  const canReverse = can("record_transactions") && !L.student.archived && !alreadyReversed;
+  const reverseBtn = canReverse
+    ? `<button class="icon-btn" style="width:1.7rem;height:1.7rem;color:var(--neg)" data-act="reverse" data-tx="${esc(t.id)}" aria-label="Reverse this entry" title="Reverse this entry">${icon("undo", "w-4 h-4")}</button>`
+    : "";
+  const reversedBadge = alreadyReversed
+    ? `<span class="badge badge-muted" title="This entry has been reversed">Reversed</span>`
+    : (isReversal ? `<span class="badge badge-muted" title="Reversal of an earlier entry">Reversal</span>` : "");
   return `<div class="trow ${isNew ? "row-new" : ""}" ${t.createdByEmail ? `title="Entered by ${esc(t.createdByEmail)}"` : ""}>
     <div class="t-info">
       <div class="flex items-center gap-2 flex-wrap">
         <span class="badge ${dep ? "badge-pos" : "badge-neg"}">${dep ? "Deposit" : "Withdrawal"}</span>
+        ${reversedBadge}
         <span style="font-size:.9rem;word-break:break-word">${detail ? esc(detail) : `<span class="text-muted">No note</span>`}</span>
         <a class="icon-btn" style="width:1.7rem;height:1.7rem" href="${esc(href)}" target="_blank" rel="noopener noreferrer" aria-label="Send this update on WhatsApp" title="Send this update on WhatsApp">${icon("chat", "w-4 h-4")}</a>
+        ${reverseBtn}
       </div>
     </div>
     <div class="t-when money">${esc(fmtDate(t.date))} · ${esc(fmtTime(t.time))}</div>
@@ -204,9 +298,10 @@ function paintLedger({ newId = "" } = {}) {
     more.hidden = true;
     return;
   }
+  const reversedIds = new Set(L.items.filter((t) => t.reversalOf).map((t) => t.reversalOf));
   list.innerHTML =
     `<div class="trow trow-head"><div>When</div><div>Details</div><div style="text-align:right">Amount</div><div style="text-align:right">Balance</div></div>` +
-    L.items.map((t) => txRow(t, t.id === newId)).join("");
+    L.items.map((t) => txRow(t, t.id === newId, reversedIds)).join("");
   more.hidden = !L.hasMore;
   setBusy(more.querySelector("button"), false);
 }
@@ -255,7 +350,7 @@ async function loadHistory(reset) {
 function parseAmount(raw) {
   const s = String(raw).replace(/[,\s₹]/g, "");
   if (!s) return { err: "Enter an amount." };
-  if (!/^\d+$/.test(s)) return { err: "Whole rupees only (no decimals or symbols)." };
+  if (!/^\d+(\.\d{1,2})?$/.test(s)) return { err: "Use rupees with up to 2 decimals (example: 150 or 150.50)." };
   const n = Number(s);
   if (n <= 0) return { err: "Amount must be greater than zero." };
   if (n > MAX_AMOUNT) return { err: `Amount is too large (maximum ${formatINR(MAX_AMOUNT)} per entry).` };
@@ -277,7 +372,7 @@ function openMoney(type) {
       <div class="space-y-4">
         <div>
           <label class="label" for="m-amt">Amount (₹) *</label>
-          <input id="m-amt" class="input money" style="font-size:1.35rem;font-weight:600" inputmode="numeric" autocomplete="off" placeholder="0" />
+          <input id="m-amt" class="input money" style="font-size:1.35rem;font-weight:600" inputmode="decimal" autocomplete="off" placeholder="0" />
           <p class="field-hint money" id="m-preview">&nbsp;</p>
           <p class="field-error" data-err="amt"></p>
         </div>
@@ -297,7 +392,7 @@ function openMoney(type) {
   const $ = (q) => el.querySelector(q);
   const amtInput = $("#m-amt");
   amtInput.addEventListener("input", () => {
-    amtInput.value = amtInput.value.replace(/[^\d]/g, "");
+    amtInput.value = amtInput.value.replace(/[^\d.]/g, "").replace(/\.(?=.*\.)/g, "").replace(/^(\d+\.\d{2}).+$/, "$1");
     const r = parseAmount(amtInput.value);
     $("#m-preview").textContent = r.n ? formatINR(r.n) : " ";
     $('[data-err="amt"]').textContent = "";
@@ -417,6 +512,14 @@ export async function render(root, ctx) {
   paintProfile();
   paintLedger();
   root.querySelector("#tx-more button").addEventListener("click", () => loadHistory(false));
+
+  root.addEventListener("click", async (e) => {
+    const rev = e.target.closest("[data-act=\"reverse\"]");
+    if (!rev) return;
+    const txId = rev.dataset.tx;
+    const tx = L.items.find((t) => t.id === txId);
+    if (tx) openReverseDialog(tx);
+  });
 
   root.querySelector("#profile").addEventListener("click", async (e) => {
     const money = e.target.closest("[data-money]");

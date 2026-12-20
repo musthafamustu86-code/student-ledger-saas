@@ -81,3 +81,9 @@ create policy audit_logs_select on public.audit_logs
     (institution_id is not null and private.is_institution_admin(institution_id))
     or (institution_id is null and private.is_platform_admin())
   );
+
+-- ---- Table access for the authenticated role --------------------------------
+-- RLS policies above filter rows; these grants let the role reach the tables.
+-- Writes go through SECURITY DEFINER RPCs, so authenticated only needs SELECT.
+grant usage on schema public to authenticated;
+grant select on all tables in schema public to authenticated;

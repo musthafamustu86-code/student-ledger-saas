@@ -18,10 +18,13 @@ export function esc(value) {
 
 // ---- Money: ₹ with Indian digit grouping (₹1,25,000) --------------------------
 const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
+const inr2 = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export function formatINR(n) {
-  const v = Math.round(Number(n) || 0);
-  return (v < 0 ? "-" : "") + "₹" + inr.format(Math.abs(v));
+  const v = Number(n) || 0;
+  const r = Math.round(Math.abs(v) * 100) / 100;
+  const text = Number.isInteger(r) ? inr.format(r) : inr2.format(r);
+  return (v < 0 ? "-" : "") + "₹" + text;
 }
 
 export function formatNumber(n) {
