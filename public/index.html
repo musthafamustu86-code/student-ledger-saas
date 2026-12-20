@@ -13,16 +13,7 @@
   <meta name="application-name" content="Student Ledger" />
 
   <!-- Apply the saved theme before first paint (prevents a white flash in dark mode) -->
-  <script>
-    (function () {
-      try {
-        var t = localStorage.getItem("theme");
-        if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
-          document.documentElement.classList.add("dark");
-        }
-      } catch (e) {}
-    })();
-  </script>
+  <script src="js/theme-init.js"></script>
 
   <!-- Font pair: Fraunces (headings) + Inter (UI, tabular numbers for money) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -31,12 +22,7 @@
 
   <!-- Tailwind via CDN (layout/spacing utilities) -->
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: "class",
-      theme: { extend: { fontFamily: { sans: ["Inter", "ui-sans-serif", "system-ui", "sans-serif"] } } },
-    };
-  </script>
+  <script src="js/tailwind-config.js"></script>
   <link rel="stylesheet" href="css/styles.css?v=20261218a" />
 
   <!-- Libraries that earn their place. "defer" keeps them running before the module scripts. -->
